@@ -284,6 +284,12 @@ body { overflow: hidden; }
   margin: 0;
 }
 
+/* 只保留自定义的常显「小眼睛」，隐藏 WebView2 / Edge 密码框自带的显示密码按钮 */
+.field input[type="password"]::-ms-reveal,
+.field input[type="password"]::-ms-clear {
+  display: none;
+}
+
 .eye {
   border: 0;
   background: transparent;
@@ -395,6 +401,7 @@ body { overflow: hidden; }
 
 .scope-select {
   flex: 0 0 auto;
+  width: 92px;
   border: 1px solid var(--line);
   background: #fff;
   color: var(--text-2);

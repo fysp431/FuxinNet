@@ -44,7 +44,25 @@ _SRC = os.path.join(_HERE, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from fuxin.main import main  # noqa: E402
+
+def _dispatch(argv: list[str]) -> int | None:
+    """headless / boottask 分支在加载 GUI 依赖之前分流。"""
+    if "--headless" in argv:
+        from fuxin import headless
+
+        return headless.main()
+    if any(item.startswith("--boottask=") for item in argv):
+        from fuxin import boot_task
+
+        return boot_task.run_helper(argv)
+    return None
+
 
 if __name__ == "__main__":
+    _code = _dispatch(sys.argv[1:])
+    if _code is not None:
+        sys.exit(_code)
+
+    from fuxin.main import main  # noqa: E402
+
     sys.exit(main())

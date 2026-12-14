@@ -49,8 +49,13 @@
     autostart: false,
     autostartScope: "user",
     autostartSystemSupported: false,
+    bootTask: { installed: false, pathOk: false, taskExe: "" },
+    loadError: "",
     ready: false,
   };
+
+  // 用户手动关掉的提示不要再被 800ms 轮询反复弹出来
+  let dismissedNotice = "";
 
   let toastTimer = 0;
   function toast(message) {
@@ -122,32 +127,39 @@
     refreshSaveButtons();
   }
 
-  function showLoadError(loadError) {
-    if (!loadError) {
+  function refreshNotice() {
+    const stale =
+      state.autostartScope === "system" &&
+      state.bootTask.installed &&
+      !state.bootTask.pathOk;
+    let text = "";
+    if (stale) {
+      text =
+        "开机任务指向的程序路径已失效（换过目录或版本），" +
+        "请重新打开一次「开机自启」开关以重新安装。";
+    } else if (state.loadError) {
+      text = "配置文件读取异常，部分设置已恢复默认：" + state.loadError;
+    }
+    if (!text || text === dismissedNotice) {
       el.notice.hidden = true;
       return;
     }
-    el.noticeText.textContent =
-      "配置文件读取异常，部分设置已恢复默认：" + loadError;
+    el.noticeText.textContent = text;
     el.notice.hidden = false;
   }
 
   function renderAutoStart() {
     const isSystem = state.autostartScope === "system";
-    // 系统级未实现：开关置灰但仍反映「用户级」真实状态，避免误以为已关闭
     el.autoStart.classList.toggle("on", !!state.autostart);
     el.autoStart.setAttribute("aria-checked", state.autostart ? "true" : "false");
-    el.autoStart.disabled = isSystem;
-    if (isSystem) {
-      el.autoStart.title = state.autostart
-        ? "系统级自启开发中；当前用户级：已开启"
-        : "系统级自启开发中；当前用户级：未开启";
-    } else {
-      el.autoStart.title = state.autostart ? "已启用，点击关闭" : "未启用，点击开启";
-    }
+    el.autoStart.disabled = false;
+    el.autoStart.title = state.autostart
+      ? "已启用，点击关闭"
+      : (isSystem ? "未启用，点击开启（需管理员授权）" : "未启用，点击开启");
     if (el.autoScope.value !== state.autostartScope) {
       el.autoScope.value = state.autostartScope;
     }
+    refreshNotice();
   }
 
   function refreshSaveButtons() {
@@ -247,6 +259,7 @@
   function applyReply(reply) {
     if (!reply) return;
     if (reply.config) hydrateConfig(reply.config);
+    if (reply.bootTask) state.bootTask = reply.bootTask;
     if (reply.state) {
       state.running = !!reply.state.running;
       state.stopping = !!reply.state.stopping;
@@ -307,10 +320,12 @@
     state.autostart = !!data.autostart;
     state.autostartScope = data.autostartScope === "system" ? "system" : "user";
     state.autostartSystemSupported = !!data.autostartSystemSupported;
+    state.bootTask = data.bootTask || state.bootTask;
+    state.loadError = data.loadError || "";
     if (data.subtitle) el.subtitle.textContent = data.subtitle;
     if (data.cursor) state.cursor = data.cursor;
     hydrateConfig(data.config);
-    showLoadError(data.loadError);
+    refreshNotice();
     if (data.state) {
       state.running = !!data.state.running;
       state.stopping = !!data.state.stopping;
@@ -363,6 +378,7 @@
         // 信任后端 normalize_scope 的归一化结果，不用请求值覆盖本地状态
         if (reply.autostartScope) state.autostartScope = reply.autostartScope;
         if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
+        if (reply.bootTask) state.bootTask = reply.bootTask;
         toast(reply.message || "已切换");
       }
       renderAutoStart();
@@ -374,9 +390,10 @@
       const want = !state.autostart;
       const reply = await call("set_autostart", want, state.autostartScope);
       if (reply) {
-        // 以后端回包为准；system 作用域下 renderAutoStart 会重新置灰
+        // 以后端回包为准，开关状态与开机任务状态一起同步
         if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
         if (reply.autostartScope) state.autostartScope = reply.autostartScope;
+        if (reply.bootTask) state.bootTask = reply.bootTask;
         toast(
           reply.message ||
             (state.autostart ? "开机自启已开启" : "开机自启已关闭")
@@ -401,6 +418,7 @@
     });
 
     el.noticeClose.addEventListener("click", () => {
+      dismissedNotice = el.noticeText.textContent;
       el.notice.hidden = true;
     });
 

@@ -167,14 +167,18 @@ def _run_app(start_minimized: bool) -> int:
     config = Config(logger)
     if config.load_error:
         logger.log(f"配置读取异常的提示已通过界面展示：{config.load_error}")
+    if autostart.normalize_state(config):
+        try:
+            config.save()
+            logger.log("已修正开机自启状态（清除残留的系统级软开关）")
+        except OSError as exc:
+            logger.log(f"保存修正后的配置失败：{exc}")
     logger.log(
         f"[环境] 检测频率={config.freq_value()}秒/次 自启作用域={config.autostart_scope}"
     )
     scope_label = "用户级" if config.autostart_scope == autostart.SCOPE_USER else "系统级"
-    logger.log(
-        f"开机自启（{scope_label}）："
-        + ("已启用" if autostart.is_enabled(config.autostart_scope) else "未启用")
-    )
+    boot_on = autostart.is_enabled(config.autostart_scope, config.boot_enabled_value())
+    logger.log(f"开机自启（{scope_label}）：" + ("已启用" if boot_on else "未启用"))
     monitor = Monitor(config, logger)
     api = Api(config, logger, monitor)
 

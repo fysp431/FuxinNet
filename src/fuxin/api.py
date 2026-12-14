@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import autostart, paths
+from . import autostart, boot_task, paths
 
 # 学号/密码白名单：ASCII 可打印字符（0x21-0x7E），排除中文、空格与控制字符
 _CREDENTIAL_MIN = 0x21
@@ -44,9 +44,12 @@ class Api:
             "config": self._config_view(),
             "state": self.monitor.snapshot(),
             "loadError": self.config.load_error,
-            "autostart": autostart.is_enabled(self.config.autostart_scope),
+            "autostart": autostart.is_enabled(
+                self.config.autostart_scope, self.config.boot_enabled_value()
+            ),
             "autostartScope": self.config.autostart_scope,
             "autostartSystemSupported": autostart.is_supported(autostart.SCOPE_SYSTEM),
+            "bootTask": boot_task.status(),
         }
 
     def _config_view(self) -> dict:
@@ -196,27 +199,90 @@ class Api:
     def _autostart_reply(self, ok: bool, message: str) -> dict:
         reply = self._reply(ok, message)
         scope = self.config.autostart_scope
-        reply["autostart"] = autostart.is_enabled(scope)
+        reply["autostart"] = autostart.is_enabled(scope, self.config.boot_enabled_value())
         reply["autostartScope"] = scope
         reply["autostartSystemSupported"] = autostart.is_supported(autostart.SCOPE_SYSTEM)
+        reply["bootTask"] = boot_task.status()
         return reply
 
+    def _set_boot_enabled(self, value: bool) -> bool:
+        """保存系统级软开关；失败时回滚内存值。"""
+        previous = self.config.boot_enabled_value()
+        self.config.set_boot_enabled(value)
+        if self._persist():
+            return True
+        self.config.set_boot_enabled(previous)
+        return False
+
+    def _enable_system_level(self) -> tuple[bool, str]:
+        """开启系统级自启：用户级为前置，任务缺失时安装，最后打开软开关。"""
+        if not autostart.is_enabled(autostart.SCOPE_USER):
+            ok, detail = autostart.enable(autostart.SCOPE_USER)
+            if not ok:
+                return False, "开启用户级自启失败：" + detail
+            self.logger.log("已启用用户级开机自启：" + detail)
+        if not boot_task.is_installed_for_current_exe():
+            ok, detail = autostart.enable(autostart.SCOPE_SYSTEM)
+            if not ok:
+                return False, detail
+            self.logger.log("已安装系统级开机任务：" + detail)
+        if not self._set_boot_enabled(True):
+            return False, _SAVE_FAILED
+        return True, ""
+
+    def _disable_all_levels(self) -> tuple[bool, str]:
+        """关闭开机自启：系统级软开关与用户级 Run 键一起关闭。"""
+        previous = self.config.boot_enabled_value()
+        if not self._set_boot_enabled(False):
+            return False, _SAVE_FAILED
+        ok, detail = autostart.disable(autostart.SCOPE_USER)
+        if not ok:
+            self._set_boot_enabled(previous)  # 失败回滚，保持原开关状态
+            return False, detail
+        return True, ""
+
     def set_autostart_scope(self, scope: str) -> dict:
-        """切换自启作用域（记住选择，不改变开关状态）。"""
+        """切换开机自启作用域。
+
+        开关开启时：
+          用户级 → 系统级：保留用户级并开启系统级（开关保持开）；
+          系统级 → 用户级：只关闭系统级，用户级保持开启（开关保持开）。
+        开关关闭时：只记住下拉框选择，不做任何实际改动。
+        """
         scope = autostart.normalize_scope(scope)
         previous = self.config.autostart_scope
+        label = "用户级" if scope == autostart.SCOPE_USER else "系统级"
+        if scope == previous:
+            return self._autostart_reply(True, f"开机自启作用域：{label}")
+        was_on = autostart.is_enabled(previous, self.config.boot_enabled_value())
         self.config.autostart_scope = scope
         if not self._persist():
             self.config.autostart_scope = previous
             return self._autostart_reply(False, _SAVE_FAILED)
-        label = "用户级" if scope == autostart.SCOPE_USER else "系统级"
         self.logger.log(f"开机自启作用域切换为：{label}")
+        if not was_on:
+            return self._autostart_reply(True, f"开机自启作用域：{label}")
+
         if scope == autostart.SCOPE_SYSTEM:
-            return self._autostart_reply(True, "系统级自启开发中，暂不可用")
+            ok, detail = self._enable_system_level()
+            if not ok:
+                self.config.autostart_scope = previous
+                self._persist()
+                self.logger.log("切换到系统级自启失败：" + detail)
+                return self._autostart_reply(False, detail)
+            self.logger.log("已开启系统级开机自启")
+            return self._autostart_reply(True, "系统级自启已开启（开机未登录也运行）")
+
+        # 系统级 → 用户级：只关闭系统级，用户级保持开启
+        if not self._set_boot_enabled(False):
+            self.config.autostart_scope = previous
+            self._persist()
+            return self._autostart_reply(False, _SAVE_FAILED)
+        self.logger.log("已关闭系统级开机自启（用户级保持开启）")
         return self._autostart_reply(True, f"开机自启作用域：{label}")
 
     def set_autostart(self, enabled: bool, scope: str = "") -> dict:
-        """开启/关闭自启；scope 为空时用上次记住的作用域。"""
+        """开启/关闭开机自启；scope 为空时用上次记住的作用域。"""
         target = autostart.normalize_scope(scope or self.config.autostart_scope)
         previous = self.config.autostart_scope
         self.config.autostart_scope = target
@@ -227,21 +293,35 @@ class Api:
 
         label = "用户级" if target == autostart.SCOPE_USER else "系统级"
         if not autostart.is_supported(target):
-            self.logger.log(f"{label}开机自启暂未实现，已忽略开启请求")
-            return self._autostart_reply(False, "系统级自启开发中，敬请期待")
+            self.logger.log(f"{label}开机自启在当前环境不可用（源码运行模式）")
+            return self._autostart_reply(
+                False, "源码运行模式不支持系统级自启，请使用打包后的 exe"
+            )
 
         if enabled:
+            if target == autostart.SCOPE_SYSTEM:
+                ok, detail = self._enable_system_level()
+                if not ok:
+                    self.logger.log("启用系统级开机自启失败：" + detail)
+                    return self._autostart_reply(False, detail)
+                self.logger.log("已开启系统级开机自启")
+                return self._autostart_reply(True, "系统级自启已开启（开机未登录也运行）")
+
+            # 用户级开启：确保系统级软开关关闭
+            if not self._set_boot_enabled(False):
+                return self._autostart_reply(False, _SAVE_FAILED)
             ok, detail = autostart.enable(target)
             if ok:
                 self.logger.log(f"已启用{label}开机自启：" + detail)
             else:
                 self.logger.log(f"启用{label}开机自启失败：" + detail)
                 return self._autostart_reply(False, detail)
-        else:
-            ok, detail = autostart.disable(target)
-            if not ok:
-                self.logger.log(f"关闭{label}开机自启失败：" + detail)
-                return self._autostart_reply(False, detail)
-            self.logger.log(f"已关闭{label}开机自启")
+            return self._autostart_reply(True, "用户级自启已开启")
 
-        return self._autostart_reply(True, "开机自启已开启" if enabled else "开机自启已关闭")
+        # 关闭：系统级与用户级一起关
+        ok, detail = self._disable_all_levels()
+        if not ok:
+            self.logger.log(f"关闭{label}开机自启失败：" + detail)
+            return self._autostart_reply(False, detail)
+        self.logger.log(f"已关闭{label}开机自启")
+        return self._autostart_reply(True, "开机自启已关闭")

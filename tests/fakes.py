@@ -11,6 +11,7 @@ class FakeConfig:
         self.load_error = ""
         self.autostart_scope = "user"
         self.auto_run = False
+        self.boot_enabled = True
         self.saved: list[str] = []
         self.save_error: str | None = None
 
@@ -26,6 +27,9 @@ class FakeConfig:
 
     def auto_run_value(self) -> bool:
         return self.auto_run
+
+    def boot_enabled_value(self) -> bool:
+        return bool(self.boot_enabled)
 
     # ---------- 写入 ----------
     def set_user(self, value: str) -> None:
@@ -43,6 +47,10 @@ class FakeConfig:
     def set_auto_run(self, value: bool) -> None:
         self.auto_run = bool(value)
         self.saved.append("auto_run")
+
+    def set_boot_enabled(self, value: bool) -> None:
+        self.boot_enabled = bool(value)
+        self.saved.append("boot_enabled")
 
     def save(self) -> None:
         if self.save_error:

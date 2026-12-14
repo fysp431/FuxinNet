@@ -8,11 +8,14 @@
        "D:\\path\\福信校网通.exe" --min
    带 --min 表示开机后直接驻留托盘，不弹主窗口。
 
-2. 系统级（预留接口，尚未开发）—— 计划是写 HKLM 的同名键（或注册计划任务，
-   /RL HIGHEST），对所有用户生效，但需要管理员权限（UAC 提权）。
-   本文件已经把调用面固定成 `scope="system"`，实现时只需填充
-   `_enable_system()` / `_disable_system()` / `_is_enabled_system()`，
-   上层 api/界面无需再改。
+2. 系统级（计划任务，BootTrigger + SYSTEM）—— 由 boot_task 安装任务
+   FuxinNetBootAuth：开机后即使没有人登录，也以 SYSTEM 身份运行 --headless
+   完成校园网认证；需要管理员权限（UAC 提权）。
+   与用户级互相独立、可同时开启：系统级不再顺带写用户级 Run 键，登录后的托盘
+   由用户级自启单独负责。任务只在首次启用/路径失效时安装；日常开关由
+   config.boot_enabled 软开关控制，不再删除/重建任务，因此不触发 UAC。
+   headless 启动会读取该标志。本文件把调用面固定成 `scope="system"`，
+   具体实现委托给 boot_task。
 """
 
 from __future__ import annotations
@@ -33,8 +36,10 @@ def normalize_scope(scope: str | None) -> str:
 
 
 def is_supported(scope: str) -> bool:
-    """系统级自启暂未实现，界面据此把开关置灰。"""
-    return normalize_scope(scope) == SCOPE_USER
+    """系统级依赖打包环境（需要 exe 路径才能装任务）。"""
+    if normalize_scope(scope) == SCOPE_SYSTEM:
+        return bool(_exe_path())
+    return True
 
 
 def _exe_path() -> str:
@@ -61,6 +66,20 @@ def _value_name() -> str:
 
 
 # ---------------------------------------------------------------- 用户级实现
+def _value_points_to_current_exe(value: str) -> bool:
+    """判断 Run 键值是否正好指向当前 exe（解析引号/空格，不做子串匹配）。"""
+    exe = _exe_path()
+    if not exe:
+        return bool(value)
+    text = value.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        target = text[1:end] if end > 0 else text
+    else:
+        target = text.split(" ")[0]
+    return os.path.normcase(os.path.abspath(target)) == os.path.normcase(exe)
+
+
 def _is_enabled_user() -> bool:
     try:
         import winreg
@@ -73,12 +92,8 @@ def _is_enabled_user() -> bool:
     except OSError:
         return False
 
-    value = str(value)
-    exe = _exe_path()
-    if not exe:
-        return bool(value)
     # 只认指向当前 exe 的条目，换目录/换版本后需重新打开开关
-    return os.path.normcase(exe) in os.path.normcase(value)
+    return _value_points_to_current_exe(str(value))
 
 
 def _enable_user() -> tuple[bool, str]:
@@ -112,41 +127,84 @@ def _disable_user() -> tuple[bool, str]:
         return False, f"删除注册表项失败：{exc}"
 
 
-# ---------------------------------------------------------------- 系统级（预留）
+# ------------------------------------------------------- 系统级（计划任务）
+def _enable_user_or_elevated() -> tuple[bool, str]:
+    """写当前用户 Run 键；被启动项保护拦截时退回提权 helper 写入。"""
+    ok, detail = _enable_user()
+    if ok:
+        return ok, detail
+    from . import boot_task
+
+    elev_ok, _elev_detail = boot_task.enable_user_run_elevated()
+    if elev_ok:
+        return True, detail
+    return False, detail
+
+
+def _disable_user_or_elevated() -> tuple[bool, str]:
+    ok, detail = _disable_user()
+    if ok:
+        return ok, detail
+    from . import boot_task
+
+    elev_ok, _elev_detail = boot_task.remove_user_run_elevated()
+    if elev_ok:
+        return True, ""
+    return False, detail
+
+
 def _is_enabled_system() -> bool:
-    """TODO(system-scope): 读取 HKLM 同名值或计划任务状态。"""
-    return False
+    from . import boot_task
+
+    return boot_task.is_installed_for_current_exe()
 
 
 def _enable_system() -> tuple[bool, str]:
-    """TODO(system-scope):
-    1) 通过 ShellExecuteW(..., "runas", ...) 提权启动自身代理进程；
-    2) 代理进程写 HKLM\\...\\Run（或 schtasks /Create /RL HIGHEST）；
-    3) 回传结果。
-    未实现前统一返回"开发中"。
-    """
-    return False, "系统级自启开发中，敬请期待"
+    """系统级：只安装/修复开机任务（不再顺带开启用户级，两者互相独立）。"""
+    from . import boot_task
+
+    ok, detail = boot_task.install_elevated()
+    if not ok:
+        return False, detail
+    return True, f"开机任务已安装（{detail}）"
 
 
 def _disable_system() -> tuple[bool, str]:
-    """TODO(system-scope): 提权删除 HKLM 值或计划任务。"""
-    return False, "系统级自启开发中，敬请期待"
+    """系统级：只移除开机任务（不触碰用户级 Run 键）。"""
+    from . import boot_task
+
+    return boot_task.remove_elevated()
+
+
+def normalize_state(config) -> bool:
+    """修正旧版本可能留下的不一致状态，返回是否发生了修改。
+
+    规则：系统级必须建立在用户级已开启之上；开关关闭（或作用域是用户级）时，
+    系统级软开关不应残留为开。
+    """
+    user_on = _is_enabled_user()
+    scope = normalize_scope(getattr(config, "autostart_scope", SCOPE_USER))
+    if config.boot_enabled_value() and (scope == SCOPE_USER or not user_on):
+        config.set_boot_enabled(False)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- 对外接口
-def is_enabled(scope: str = SCOPE_USER) -> bool:
+def is_enabled(scope: str = SCOPE_USER, boot_enabled: bool = True) -> bool:
+    """当前作用域是否已启用；系统级还需软开关为开。"""
     if normalize_scope(scope) == SCOPE_SYSTEM:
-        return _is_enabled_system()
+        return boot_enabled and _is_enabled_system()
     return _is_enabled_user()
 
 
 def enable(scope: str = SCOPE_USER) -> tuple[bool, str]:
     if normalize_scope(scope) == SCOPE_SYSTEM:
         return _enable_system()
-    return _enable_user()
+    return _enable_user_or_elevated()
 
 
 def disable(scope: str = SCOPE_USER) -> tuple[bool, str]:
     if normalize_scope(scope) == SCOPE_SYSTEM:
         return _disable_system()
-    return _disable_user()
+    return _disable_user_or_elevated()

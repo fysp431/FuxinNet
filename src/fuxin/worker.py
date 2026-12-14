@@ -119,7 +119,7 @@ class Monitor:
             self.last_message = message
 
     # ------------------------------------------------------------ 启停
-    def start(self) -> tuple[bool, str]:
+    def start(self, persist_intent: bool = True) -> tuple[bool, str]:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 if self._stop.is_set():
@@ -154,11 +154,12 @@ class Monitor:
             f"门户={net.portal_host()} =========="
         )
         thread.start()
-        try:
-            self.config.set_auto_run(True)
-            self.config.save()
-        except Exception as exc:
-            self.logger.log(f"记录自动运行意图失败：{exc}")
+        if persist_intent:
+            try:
+                self.config.set_auto_run(True)
+                self.config.save()
+            except Exception as exc:
+                self.logger.log(f"记录自动运行意图失败：{exc}")
         self._emit_state()
         return True, ""
 

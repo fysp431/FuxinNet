@@ -52,20 +52,39 @@ def decrypt_text(token: str, salt: str) -> str:
 class Config:
     """内存中的配置；pass 明文只存在内存里，落盘前加密。"""
 
-    def __init__(self, logger) -> None:
+    def __init__(self, logger, base_dir: str | None = None) -> None:
         self._logger = logger
         self._lock = threading.RLock()
+        # 无界面模式（SYSTEM）会显式传入目录；托盘程序保持默认（走 paths.config_path）
+        self.base_dir = base_dir
+        self._reset_fields()
+        self.load()
+
+    def _reset_fields(self) -> None:
         self.user = ""
         self.password = ""
         self.freq = paths.DEFAULT_FREQ
         self.autostart_scope = "user"
         self.auto_run = False
+        # 系统级开机任务是否生效（软开关）。全新安装缺省关闭；
+        # 老配置缺少 boot_enabled 行时由 load() 按兼容语义补成 True。
+        self.boot_enabled = False
         self.load_error = ""
-        self.load()
+
+    def reload(self) -> None:
+        """从磁盘重新读取配置，用于长期运行的进程感知外部修改。"""
+        with self._lock:
+            self._reset_fields()
+            self.load()
 
     # ---------- 读写 ----------
+    def _config_path(self) -> str:
+        if self.base_dir is None:
+            return paths.config_path()
+        return os.path.join(self.base_dir, paths.CONFIG_NAME)
+
     def load(self) -> None:
-        path = paths.config_path()
+        path = self._config_path()
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
                 raw = fh.read()
@@ -76,6 +95,7 @@ class Config:
             self._logger.log(self.load_error)
             return
 
+        saw_boot_enabled = False
         for line in raw.replace("\r\n", "\n").split("\n"):
             line = line.strip()
             if not line or "=" not in line:
@@ -92,6 +112,9 @@ class Config:
                     self.autostart_scope = scope if scope in ("user", "system") else "user"
                 elif key == "auto_run":
                     self.auto_run = value.strip() == "1"
+                elif key == "boot_enabled":
+                    saw_boot_enabled = True
+                    self.boot_enabled = value.strip() == "1"
                 elif key == "freq":
                     number = int(value.strip())
                     if number < paths.MIN_FREQ:
@@ -103,6 +126,9 @@ class Config:
             except Exception as exc:  # 单行损坏不影响其它字段
                 self.load_error = f"配置项 {key} 解析失败：{exc}"
                 self._logger.log(self.load_error)
+        if not saw_boot_enabled:
+            # 兼容旧配置：没有该字段时保持历史语义（系统级任务视为生效）
+            self.boot_enabled = True
 
     def save(self) -> None:
         with self._lock:
@@ -114,8 +140,9 @@ class Config:
             lines.append(f"freq={self.freq}")
             lines.append(f"autostart_scope={self.autostart_scope}")
             lines.append(f"auto_run={1 if self.auto_run else 0}")
+            lines.append(f"boot_enabled={1 if self.boot_enabled else 0}")
             payload = "\n".join(lines) + "\n"
-            target = paths.config_path()
+            target = self._config_path()
             tmp = target + ".tmp"
             try:
                 with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
@@ -157,3 +184,11 @@ class Config:
     def auto_run_value(self) -> bool:
         with self._lock:
             return bool(self.auto_run)
+
+    def set_boot_enabled(self, value: bool) -> None:
+        with self._lock:
+            self.boot_enabled = bool(value)
+
+    def boot_enabled_value(self) -> bool:
+        with self._lock:
+            return bool(self.boot_enabled)
