@@ -50,7 +50,39 @@ _USER_AGENT = (
 _RE_JS_JUMP = re.compile(
     r"""(?:location(?:\.href)?|window\.location|top\.location)\s*=\s*['"(]([^'")\s]+)"""
 )
-_RE_META_JUMP = re.compile(r"""(?i)http-equiv=["']?refresh["']?[^>]*url=([^'"\s>]+)""")
+_RE_META_JUMP = re.compile(
+    r"""(?i)http-equiv=["']?refresh["']?[^>]*url\s*=\s*['"]?([^'"\s>]+)"""
+)
+
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXTS: dict[bool, ssl.SSLContext] = {}
+
+
+def _ssl_context(insecure: bool) -> ssl.SSLContext:
+    """按需缓存 SSLContext：仅门户主机允许放宽证书校验。"""
+    with _SSL_LOCK:
+        context = _SSL_CONTEXTS.get(insecure)
+        if context is None:
+            context = ssl.create_default_context()
+            if insecure:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            _SSL_CONTEXTS[insecure] = context
+        return context
+
+
+def _is_portal_host(host: str) -> bool:
+    portal = portal_host().strip().lower()
+    if "://" in portal:
+        portal = urllib.parse.urlsplit(portal).hostname or ""
+    else:
+        portal = portal.split("/", 1)[0]
+        if portal.startswith("["):
+            portal = portal[1:].split("]", 1)[0]
+        elif ":" in portal:
+            portal = portal.split(":", 1)[0]
+    host = host.lower()
+    return host == portal or host in ("localhost", "127.0.0.1", "::1")
 
 
 def _diag(logger, message: str) -> None:
@@ -88,7 +120,10 @@ def http_request(
     max_bytes: int = HTML_LIMIT,
 ) -> Response:
     """不跟随重定向、不使用代理的单次请求。"""
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        return Response(error=f"URL 无效: {exc}")
     if not parts.scheme or not parts.hostname:
         return Response(error="URL 无效")
     scheme = parts.scheme.lower()
@@ -112,10 +147,9 @@ def http_request(
 
     kwargs = {"timeout": timeout}
     if scheme == "https":
-        context = ssl.create_default_context()
-        # 校园门户常见自签证书，这里保持历史行为；仅用于门户自身，不携带凭据
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+        # 校园门户常见自签证书：仅对配置的门户主机/本机放宽校验，
+        # 跟随跳转链访问的外部 HTTPS 主机保持正常证书与主机名校验。
+        context = _ssl_context(not _is_portal_host(host))
         conn = http.client.HTTPSConnection(host, port, context=context, **kwargs)
     else:
         conn = http.client.HTTPConnection(host, port, **kwargs)
@@ -231,16 +265,8 @@ def resolve_url(url: str, base: str) -> str:
     url = url.strip().strip("'\"")
     if url.startswith("http://") or url.startswith("https://"):
         return url
-    # 协议相对 URL 必须放在绝对路径判断之前，否则会被当成 "/xxx" 拼接
-    if url.startswith("//"):
-        scheme = "https" if base.lower().startswith("https://") else "http"
-        return f"{scheme}:{url}"
-    if url.startswith("/"):
-        return f"http://{url_host(base)}{url}"
-    idx = base.rfind("/")
-    if idx > 7:
-        return base[: idx + 1] + url
-    return f"http://{url_host(base)}/{url}"
+    # urljoin 统一处理相对路径、协议相对 URL、绝对路径与 https 协议继承
+    return urllib.parse.urljoin(base.strip(), url)
 
 
 def is_auth_page(url: str) -> bool:
@@ -309,9 +335,8 @@ def follow_chain(
     )
     if not location or resp.status < 300 or resp.status >= 400:
         return ""
-    if location.startswith("/"):
-        location = f"http://{url_host(url)}{location}"
-    if not location.startswith("http"):
+    location = resolve_url(location, url)
+    if not (location.startswith("http://") or location.startswith("https://")):
         return ""
     if is_auth_page(location):
         return location
@@ -329,7 +354,7 @@ def find_portal_url(logger, stop=None, on_url=None) -> str:
     for entry in entries:
         if stop is not None and stop.is_set():
             return ""
-        logger.log(f"[数据] 尝试门户入口：{entry[:80]}")
+        _diag(logger, f"尝试门户入口：{entry[:80]}")
         found = follow_chain(entry, logger, 0, stop, on_url)
         if found:
             return found

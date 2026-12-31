@@ -17,13 +17,33 @@ import subprocess
 import sys
 import tempfile
 import time
+from ctypes import wintypes
 from xml.sax.saxutils import escape, unescape
 
 TASK_NAME = "FuxinNetBootAuth"
 _FLAG = "--boottask"
 _RESULT = "--result"
+_SID = "--sid"
 _CREATE_NO_WINDOW = 0x08000000
 _UAC_TIMEOUT = 60.0
+
+
+# 显式声明 shell32 原型：ShellExecuteW 返回 HINSTANCE，64 位下默认 c_int 会截断
+try:
+    _shell32 = ctypes.windll.shell32
+    _shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    _shell32.ShellExecuteW.restype = ctypes.c_void_p
+    _shell32.IsUserAnAdmin.argtypes = []
+    _shell32.IsUserAnAdmin.restype = wintypes.BOOL
+except Exception:  # pragma: no cover - 非 Windows 或测试替身
+    pass
 
 
 # ---------------------------------------------------------------- 任务 XML
@@ -93,17 +113,20 @@ def _decode(raw: bytes) -> str:
     """
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return raw.decode("utf-16", "replace")
-    try:
-        text = raw.decode("gbk", "replace")
-    except LookupError:
-        return raw.decode("utf-8", "replace")
-    # 无 BOM 的 UTF-16：每两个字节就有一个 \x00
-    if text.count("\x00") > len(text) // 4:
-        try:
-            return raw.decode("utf-16-le", "replace")
-        except UnicodeDecodeError:
-            return text
-    return text
+    gbk_text = raw.decode("gbk", "replace")
+    # 无 BOM 的 UTF-16LE：纯中文可能没有任何 \x00，因此比较两种解码的
+    # 替换字符/控制字符数量，选择更干净的一种（GBK 正常文本平局时保持 GBK）。
+    if len(raw) >= 2 and len(raw) % 2 == 0:
+        u16_text = raw.decode("utf-16-le", "replace")
+
+        def _bad(text: str) -> int:
+            return text.count("\ufffd") + sum(
+                1 for ch in text if ord(ch) < 0x20 and ch not in "\r\n\t"
+            )
+
+        if _bad(u16_text) < _bad(gbk_text):
+            return u16_text
+    return gbk_text
 
 
 def _run(args: list[str], timeout: float = 30.0) -> tuple[int, str]:
@@ -125,12 +148,20 @@ def install(exe: str) -> tuple[bool, str]:
     """写入任务（需管理员）。返回 (是否成功, 说明)。"""
     if not exe or not os.path.exists(exe):
         return False, f"程序路径无效：{exe}"
-    xml_path = os.path.join(tempfile.gettempdir(), "fuxin_boot_task.xml")
+    fd, xml_path = tempfile.mkstemp(prefix="fuxin_boot_task_", suffix=".xml")
     try:
         # schtasks 对 XML 编码敏感：UTF-16 + BOM 最稳
-        with open(xml_path, "w", encoding="utf-16", newline="\r\n") as fh:
+        with os.fdopen(fd, "w", encoding="utf-16", newline="\r\n") as fh:
             fh.write(_task_xml(exe))
     except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(xml_path)
+        except OSError:
+            pass
         return False, f"写入任务定义失败：{exc}"
 
     try:
@@ -147,11 +178,18 @@ def install(exe: str) -> tuple[bool, str]:
 
 def remove() -> tuple[bool, str]:
     """删除任务（需管理员）。任务本来就不存在视为成功。"""
+    # 先查询是否存在，避免匹配不同语言版本的错误文案
+    query_code, _query_out = _run(["schtasks", "/query", "/tn", TASK_NAME], timeout=5.0)
+    if query_code != 0:
+        return True, ""
     code, output = _run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"])
     if code == 0:
         return True, ""
-    lowered = output.lower()
-    if "cannot find" in lowered or "找不到" in output or "不存在" in output:
+    # 删除失败后再查询确认：可能已被其它进程移除
+    check_code, _check_out = _run(
+        ["schtasks", "/query", "/tn", TASK_NAME], timeout=5.0
+    )
+    if check_code != 0:
         return True, ""
     return False, f"删除开机任务失败：{output.strip()[:200]}"
 
@@ -168,11 +206,9 @@ def installed_exe(timeout: float = 5.0) -> str:
 def is_installed_for_current_exe() -> bool:
     """任务存在且指向当前 exe。换目录/换版本后会返回 False。"""
     task_exe = installed_exe()
-    current = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
-    if not task_exe:
+    current = _current_exe()
+    if not task_exe or not current:
         return False
-    if not current:
-        return True
     return os.path.normcase(os.path.abspath(task_exe)) == os.path.normcase(current)
 
 
@@ -183,7 +219,68 @@ def _current_exe() -> str:
     return ""
 
 
-def _perform(action: str, exe: str) -> tuple[bool, str]:
+def _current_user_sid() -> str:
+    """返回当前进程用户的字符串 SID；失败返回空串（helper 退回 HKCU）。"""
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            wintypes.LPVOID,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+        ):
+            return ""
+        try:
+            size = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            if not size.value:
+                return ""
+            buf = ctypes.create_string_buffer(size.value)
+            if not advapi32.GetTokenInformation(
+                token, 1, buf, size.value, ctypes.byref(size)
+            ):
+                return ""
+            sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+            sid_text = wintypes.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(
+                sid_ptr, ctypes.byref(sid_text)
+            ):
+                return ""
+            try:
+                return sid_text.value or ""
+            finally:
+                kernel32.LocalFree(sid_text)
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return ""
+
+
+def _perform(action: str, exe: str, sid: str = "") -> tuple[bool, str]:
     """在当前（可能是提权后的）进程里执行动作。"""
     if action == "install":
         return install(exe)
@@ -194,9 +291,9 @@ def _perform(action: str, exe: str) -> tuple[bool, str]:
         from . import autostart
 
         return (
-            autostart._enable_user()
+            autostart._enable_user(sid)
             if action == "userrun"
-            else autostart._disable_user()
+            else autostart._disable_user(sid)
         )
     return False, f"未知动作：{action}"
 
@@ -214,29 +311,37 @@ def _elevated(action: str) -> tuple[bool, str]:
     result_dir = tempfile.mkdtemp(prefix="fuxin_uac_")
     result_path = os.path.join(result_dir, "result.txt")
     params = f'{_FLAG}={action} {_RESULT}="{result_path}"'
+    if action in ("userrun", "removeuserrun"):
+        sid = _current_user_sid()
+        if sid:
+            params += f' {_SID}="{sid}"'
     try:
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
-    except Exception as exc:
-        return False, f"提权启动失败：{exc}"
-    if rc <= 32:
-        return False, "已取消提权或提权失败，开机任务未生效"
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", exe, params, None, 0
+            )
+        except Exception as exc:
+            return False, f"提权启动失败：{exc}"
+        if rc is None or rc <= 32:
+            return False, "已取消提权或提权失败，开机任务未生效"
 
-    deadline = time.monotonic() + _UAC_TIMEOUT
-    while time.monotonic() < deadline:
-        if os.path.exists(result_path):
-            time.sleep(0.1)  # 等子进程写完
-            try:
-                with open(result_path, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            except OSError:
-                text = ""
-            _cleanup(result_path, result_dir)
-            ok = text.startswith("ok=1")
-            detail = text.split("\n", 1)[-1].strip()
-            return ok, detail
-        time.sleep(0.2)
-    _cleanup(result_path, result_dir)
-    return False, f"未收到授权结果（{int(_UAC_TIMEOUT)} 秒），请重试"
+        deadline = time.monotonic() + _UAC_TIMEOUT
+        while time.monotonic() < deadline:
+            if os.path.exists(result_path):
+                try:
+                    with open(
+                        result_path, encoding="utf-8", errors="replace"
+                    ) as fh:
+                        text = fh.read()
+                except OSError:
+                    text = ""
+                ok = text.startswith("ok=1")
+                detail = text.split("\n", 1)[-1].strip()
+                return ok, detail
+            time.sleep(0.2)
+        return False, f"未收到授权结果（{int(_UAC_TIMEOUT)} 秒），请重试"
+    finally:
+        _cleanup(result_path, result_dir)
 
 
 def _cleanup(path: str, directory: str) -> None:
@@ -260,16 +365,25 @@ def run_helper(argv: list[str]) -> int:
     for item in argv:
         if item.startswith(_RESULT + "="):
             result_path = item.split("=", 1)[1].strip('"')
+    sid = ""
+    for item in argv:
+        if item.startswith(_SID + "="):
+            sid = item.split("=", 1)[1].strip('"')
 
     exe = _current_exe()
-    ok, message = _perform(action, exe)
+    ok, message = _perform(action, exe, sid)
 
     if result_path:
+        tmp_path = result_path + ".tmp"
         try:
-            with open(result_path, "w", encoding="utf-8", newline="\n") as fh:
+            with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(("ok=1\n" if ok else "ok=0\n") + (message or ""))
+            os.replace(tmp_path, result_path)
         except OSError:
-            pass
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     return 0
 
 

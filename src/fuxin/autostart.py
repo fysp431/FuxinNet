@@ -11,8 +11,8 @@
 2. 系统级（计划任务，BootTrigger + SYSTEM）—— 由 boot_task 安装任务
    FuxinNetBootAuth：开机后即使没有人登录，也以 SYSTEM 身份运行 --headless
    完成校园网认证；需要管理员权限（UAC 提权）。
-   与用户级互相独立、可同时开启：系统级不再顺带写用户级 Run 键，登录后的托盘
-   由用户级自启单独负责。任务只在首次启用/路径失效时安装；日常开关由
+   系统级以用户级为前置：由 api 层负责先补齐用户级 Run 键，登录后的托盘由
+   用户级自启单独负责。任务只在首次启用/路径失效时安装；日常开关由
    config.boot_enabled 软开关控制，不再删除/重建任务，因此不触发 UAC。
    headless 启动会读取该标志。本文件把调用面固定成 `scope="system"`，
    具体实现委托给 boot_task。
@@ -36,10 +36,8 @@ def normalize_scope(scope: str | None) -> str:
 
 
 def is_supported(scope: str) -> bool:
-    """系统级依赖打包环境（需要 exe 路径才能装任务）。"""
-    if normalize_scope(scope) == SCOPE_SYSTEM:
-        return bool(_exe_path())
-    return True
+    """两种作用域都依赖打包环境：源码运行没有有意义的 exe 路径可写入。"""
+    return bool(_exe_path())
 
 
 def _exe_path() -> str:
@@ -70,7 +68,7 @@ def _value_points_to_current_exe(value: str) -> bool:
     """判断 Run 键值是否正好指向当前 exe（解析引号/空格，不做子串匹配）。"""
     exe = _exe_path()
     if not exe:
-        return bool(value)
+        return False
     text = value.strip()
     if text.startswith('"'):
         end = text.find('"', 1)
@@ -96,28 +94,42 @@ def _is_enabled_user() -> bool:
     return _value_points_to_current_exe(str(value))
 
 
-def _enable_user() -> tuple[bool, str]:
+def _run_key_root(winreg, sid: str = "") -> tuple[int, str]:
+    """指定 SID 时写 HKEY_USERS\\<SID>（跨账户提权 helper 用），否则写 HKCU。"""
+    if sid:
+        return winreg.HKEY_USERS, f"{sid}\\{RUN_KEY}"
+    return winreg.HKEY_CURRENT_USER, RUN_KEY
+
+
+def _enable_user(sid: str = "") -> tuple[bool, str]:
     data = _value_data()
     if not data:
         return False, "源码运行模式不支持写入自启，请使用打包后的 exe"
     try:
         import winreg
 
+        root, subkey = _run_key_root(winreg, sid)
         with winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+            root, subkey, 0, winreg.KEY_SET_VALUE
         ) as key:
             winreg.SetValueEx(key, _value_name(), 0, winreg.REG_SZ, data)
+        # 读回校验，避免提权 helper 写错配置单元却返回成功
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+            actual, _ = winreg.QueryValueEx(key, _value_name())
+        if str(actual) != data:
+            return False, "写入注册表后校验不一致，开机自启未生效"
         return True, data
     except OSError as exc:
         return False, f"写入注册表失败：{exc}"
 
 
-def _disable_user() -> tuple[bool, str]:
+def _disable_user(sid: str = "") -> tuple[bool, str]:
     try:
         import winreg
 
+        root, subkey = _run_key_root(winreg, sid)
         with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+            root, subkey, 0, winreg.KEY_SET_VALUE
         ) as key:
             winreg.DeleteValue(key, _value_name())
         return True, ""
@@ -135,10 +147,10 @@ def _enable_user_or_elevated() -> tuple[bool, str]:
         return ok, detail
     from . import boot_task
 
-    elev_ok, _elev_detail = boot_task.enable_user_run_elevated()
+    elev_ok, elev_detail = boot_task.enable_user_run_elevated()
     if elev_ok:
-        return True, detail
-    return False, detail
+        return True, elev_detail or "已通过提权写入用户级自启"
+    return False, elev_detail or detail
 
 
 def _disable_user_or_elevated() -> tuple[bool, str]:
@@ -147,10 +159,10 @@ def _disable_user_or_elevated() -> tuple[bool, str]:
         return ok, detail
     from . import boot_task
 
-    elev_ok, _elev_detail = boot_task.remove_user_run_elevated()
+    elev_ok, elev_detail = boot_task.remove_user_run_elevated()
     if elev_ok:
         return True, ""
-    return False, detail
+    return False, elev_detail or detail
 
 
 def _is_enabled_system() -> bool:
@@ -191,7 +203,7 @@ def normalize_state(config) -> bool:
 
 
 # ---------------------------------------------------------------- 对外接口
-def is_enabled(scope: str = SCOPE_USER, boot_enabled: bool = True) -> bool:
+def is_enabled(scope: str = SCOPE_USER, boot_enabled: bool = False) -> bool:
     """当前作用域是否已启用；系统级还需软开关为开。"""
     if normalize_scope(scope) == SCOPE_SYSTEM:
         return boot_enabled and _is_enabled_system()

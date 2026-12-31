@@ -2,8 +2,6 @@
 
 > 断网自动重连，告别手动点「登录」。一个常驻托盘的小工具，专为 **福建信息职业技术学院平潭校区（FJPIT）** 校园网 ePortal 认证打造。
 
-因实训周和期末周将至，本项目临时暂停维护，恢复时间待定
-
 <p>  
   <img alt="version" src="https://img.shields.io/badge/version-v2.1.0--alpha1-2f6fed">  
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4">  

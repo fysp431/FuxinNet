@@ -15,7 +15,7 @@ from fakes import FakeLogger
 
 from fuxin import auth, net, paths
 from fuxin import config as fconfig
-from fuxin.diagnostics import MAX_DUMP_BYTES, AuthDiagnostic
+from fuxin.diagnostics import MAX_DUMP_BYTES, MAX_DUMP_FILES, AuthDiagnostic
 
 
 # ---------------------------------------------------------------- 1. 解析
@@ -322,3 +322,103 @@ def test_config_reads_legacy_file(monkeypatch, tmp_path) -> None:
     cfg = fconfig.Config(FakeLogger())
     assert cfg.user == "2025015413"
     assert cfg.freq == 300
+
+
+def test_rsa_encrypt_accepts_odd_length_exponent() -> None:
+    key, _exponent_hex, modulus_hex = _key_material()
+    encrypted = auth.rsa_encrypt("10001", modulus_hex, "test123")
+    numbers = key.private_numbers()
+    block = pow(int(encrypted), numbers.d, numbers.public_numbers.n).to_bytes(128, "big")
+    assert block.startswith(b"\x00\x02")
+    assert block.split(b"\x00", 2)[-1] == b"test123"
+
+
+def test_parse_login_result_non_json_msg_field() -> None:
+    body = 'garbage "msg":"\\u5bc6\\u7801\\u4e0d\\u5339\\u914d" tail'
+    ok, message = auth.parse_login_result(body)
+    assert ok is False
+    assert message == "密码不匹配"
+
+
+def test_decode_unicode_escapes_replaces_lone_surrogate() -> None:
+    decoded = auth.decode_unicode_escapes(r"\ud800")
+    assert "\ud800" not in decoded
+    assert decoded.encode("utf-8")  # 可安全写入日志/诊断
+
+
+def test_get_page_info_non_json_encrypt_flag_tolerates_spaces(monkeypatch) -> None:
+    body = (
+        '{passwordEncrypt: "TRUE", "publicKeyExponent":"10001", '
+        '"publicKeyModulus":"abcd"}'
+    )
+    monkeypatch.setattr(
+        net, "http_request", lambda *args, **kwargs: net.Response(status=200, body=body.encode())
+    )
+    info = auth.get_page_info("h", "idx")
+    assert info["encrypt"] is True
+    assert info["exponent"] == "10001"
+
+
+def test_login_stops_on_page_info_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        auth,
+        "get_page_info",
+        lambda *args, **kwargs: {
+            "encrypt": False,
+            "exponent": "",
+            "modulus": "",
+            "body": "",
+            "error": "TimeoutError: timed out",
+        },
+    )
+
+    def must_not_post(*args, **kwargs):
+        raise AssertionError("pageInfo 失败时不应继续提交登录请求")
+
+    monkeypatch.setattr(net, "http_request", must_not_post)
+    with pytest.raises(auth.AuthFailed) as excinfo:
+        auth.login("h", "idx", "user", "plain-password", None)
+    assert "获取认证页面信息失败" in str(excinfo.value)
+
+
+def test_stop_during_login_is_silent(monkeypatch) -> None:
+    stop = threading.Event()
+    monkeypatch.setattr(net, "check_online", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        net,
+        "find_portal_url",
+        lambda *args, **kwargs: "http://h/eportal/index.jsp?wlanuserip=1&x=12345",
+    )
+
+    def fake_login(host, index_params, username, password, logger=None, stop=None, dump=None):
+        stop.set()
+        return False, "密码不匹配"
+
+    monkeypatch.setattr(auth, "login", fake_login)
+    with pytest.raises(auth.AuthStopped):
+        auth.try_authenticate(stop, FakeLogger(), "user", "pass")
+
+
+def test_diagnostic_keeps_latest_and_never_overwrites(tmp_path) -> None:
+    log = _PathLogger(str(tmp_path / "fuxin_log.txt"))
+    first = AuthDiagnostic(log, "reason-first")
+    first.add("section", "content-first")
+    second = AuthDiagnostic(log, "reason-second")
+    second.add("section", "content-second")
+    path_first = first.save()
+    path_second = second.save()
+    assert path_first and path_second and path_first != path_second
+    with open(path_first, encoding="utf-8") as fh:
+        assert "content-first" in fh.read()
+    with open(path_second, encoding="utf-8") as fh:
+        assert "content-second" in fh.read()
+    paths_saved = []
+    for index in range(10):
+        dump = AuthDiagnostic(log, f"reason-{index}")
+        dump.add("section", f"content-{index}")
+        paths_saved.append(dump.save())
+    assert all(paths_saved)
+    remaining = sorted(
+        name for name in os.listdir(tmp_path) if name.startswith("fuxin_dump_")
+    )
+    assert len(remaining) == MAX_DUMP_FILES

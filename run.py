@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 
 _APP_CONFIG = """<?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -28,13 +29,38 @@ def _ensure_dotnet_config() -> None:
         return
     exe_path = sys.executable
     config_path = exe_path + ".config"
-    if os.path.exists(config_path):
-        return
     try:
-        with open(config_path, "w", encoding="utf-8") as fh:
-            fh.write(_APP_CONFIG)
+        if os.path.exists(config_path):
+            with open(config_path, encoding="utf-8", errors="replace") as fh:
+                existing = fh.read()
+            # 仅在内容完整有效时短路；半截/空文件需重写修复
+            if "<loadFromRemoteSources" in existing and 'enabled="true"' in existing:
+                return
     except OSError:
-        pass  # 目录不可写时只能作罢，正常路径通常可写
+        pass
+    directory = os.path.dirname(os.path.abspath(config_path))
+    fd = -1
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=".fuxin_appconfig_", suffix=".tmp", dir=directory
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_APP_CONFIG)
+        os.replace(tmp, config_path)
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        # 此时日志系统尚未初始化，向 stderr 输出可诊断警告
+        print(f"警告：无法写入 {config_path}：{exc}", file=sys.stderr)
 
 
 _ensure_dotnet_config()

@@ -28,6 +28,19 @@ RETRY_GAP = 60         # 启动失败后的重试间隔（秒）
 HEADLESS_LOG_NAME = "fuxin_headless_log.txt"
 
 _wtsapi32 = ctypes.WinDLL("wtsapi32")
+_wtsapi32.WTSQuerySessionInformationW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(wintypes.DWORD),
+]
+_wtsapi32.WTSQuerySessionInformationW.restype = wintypes.BOOL
+_wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+_wtsapi32.WTSFreeMemory.restype = None
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.WTSGetActiveConsoleSessionId.argtypes = []
+_kernel32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
 _WTS_CURRENT_SERVER = 0
 _WTS_USER_NAME = 5
 _INVALID_SESSION = 0xFFFFFFFF
@@ -40,7 +53,7 @@ def interactive_user_present() -> bool:
     任何异常都按「有用户」处理 —— 宁可少认证一轮，也不要和托盘程序抢。
     """
     try:
-        session = ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
+        session = _kernel32.WTSGetActiveConsoleSessionId()
         if session == _INVALID_SESSION:
             return False
         buf = ctypes.c_void_p()
@@ -53,7 +66,8 @@ def interactive_user_present() -> bool:
             ctypes.byref(size),
         )
         if not ok:
-            return False
+            # 查询失败按“有用户”失败安全处理，避免和托盘程序抢认证
+            return True
         try:
             name = ctypes.wstring_at(buf.value, size.value // 2).rstrip("\x00")
             return bool(name.strip())

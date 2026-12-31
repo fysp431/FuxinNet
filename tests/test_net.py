@@ -53,3 +53,38 @@ def test_check_online_stop_before_probe(monkeypatch) -> None:
     stop = threading.Event()
     stop.set()
     assert net.check_online(stop=stop) is False
+
+
+def test_resolve_url_keeps_https_and_relative_paths() -> None:
+    assert net.resolve_url("/a/b", "https://10.0.0.1/eportal/index.jsp") == (
+        "https://10.0.0.1/a/b"
+    )
+    assert net.resolve_url("login.jsp?x=1", "http://h/eportal/index.jsp?y=1") == (
+        "http://h/eportal/login.jsp?x=1"
+    )
+
+
+def test_extract_jump_accepts_quoted_meta_url() -> None:
+    html = """<meta http-equiv="refresh" content="0;url='http://h/eportal/index.jsp?x=12345'">"""
+    assert net.extract_jump(html, BASE) == "http://h/eportal/index.jsp?x=12345"
+
+
+def test_http_request_malformed_url_returns_error() -> None:
+    resp = net.http_request("http://[::1")
+    assert resp.error
+    assert "URL 无效" in resp.error
+
+
+def test_follow_chain_handles_relative_and_protocol_relative_location(monkeypatch) -> None:
+    responses = {
+        "http://h/start": net.Response(
+            status=302, headers={"location": "login.jsp?wlanuserip=123456789"}
+        ),
+        "http://h/login.jsp?wlanuserip=123456789": net.Response(
+            status=302,
+            headers={"location": "//portal.local/eportal/index.jsp?x=123456789"},
+        ),
+    }
+    monkeypatch.setattr(net, "http_request", lambda url, **kwargs: responses[url])
+    result = net.follow_chain("http://h/start", None)
+    assert result == "http://portal.local/eportal/index.jsp?x=123456789"

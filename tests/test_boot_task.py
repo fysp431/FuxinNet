@@ -587,3 +587,76 @@ def test_uac_timeout_is_60s_and_message(monkeypatch) -> None:
     ok, detail = boot_task._elevated("install")
     assert ok is False
     assert "未收到授权结果" in detail
+
+
+def test_decode_without_bom_chinese_utf16_matches_gbk() -> None:
+    text = "福信校网通：开机后在未登录状态自动完成校园网认证"
+    assert boot_task._decode(text.encode("utf-16-le")) == text
+    assert boot_task._decode(text.encode("gbk")) == text
+
+
+def test_remove_checks_existence_without_matching_locale_text(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    responses = iter([(0, ""), (1, "Vorgang konnte nicht gefunden werden"), (1, "")])
+
+    def fake_run(args, timeout=30.0):
+        calls.append(args)
+        return next(responses)
+
+    monkeypatch.setattr(boot_task, "_run", fake_run)
+    ok, _detail = boot_task.remove()
+    assert ok is True
+    assert calls[0][:2] == ["schtasks", "/query"]
+    assert calls[1][:2] == ["schtasks", "/delete"]
+
+
+def test_config_reload_keeps_old_values_on_read_error(tmp_path) -> None:
+    from fakes import FakeLogger
+
+    from fuxin import config as fconfig
+
+    cfg = fconfig.Config(FakeLogger(), base_dir=str(tmp_path))
+    cfg.set_boot_enabled(True)
+    cfg.set_user("2025000001")
+    cfg.set_password("oldpass")
+    cfg.save()
+    (tmp_path / "fuxin_config.dat").unlink()
+    cfg.reload()
+    assert cfg.boot_enabled_value() is True
+    assert cfg.user == "2025000001"
+    assert cfg.password == "oldpass"
+    assert cfg.load_error
+
+
+def test_config_save_leaves_no_temp_files(tmp_path) -> None:
+    from fakes import FakeLogger
+
+    from fuxin import config as fconfig
+
+    cfg = fconfig.Config(FakeLogger(), base_dir=str(tmp_path))
+    cfg.set_user("2025000001")
+    cfg.save()
+    assert [path.name for path in tmp_path.iterdir()] == ["fuxin_config.dat"]
+
+
+def test_run_helper_passes_target_sid(monkeypatch, tmp_path) -> None:
+    result_path = tmp_path / "result.txt"
+    captured: dict[str, str] = {}
+
+    def fake_perform(action: str, exe: str, sid: str = ""):
+        captured["action"] = action
+        captured["sid"] = sid
+        return True, "ok-detail"
+
+    monkeypatch.setattr(boot_task, "_perform", fake_perform)
+    monkeypatch.setattr(boot_task, "_current_exe", lambda: r"D:\Apps\FuxinNet.exe")
+    code = boot_task.run_helper(
+        [
+            "--boottask=userrun",
+            f"--result={result_path}",
+            "--sid=S-1-5-21-1000",
+        ]
+    )
+    assert code == 0
+    assert captured == {"action": "userrun", "sid": "S-1-5-21-1000"}
+    assert result_path.read_text(encoding="utf-8").startswith("ok=1")

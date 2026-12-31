@@ -103,3 +103,40 @@ def test_back_migration_keeps_existing_app_config(monkeypatch, tmp_path) -> None
 
     assert paths.data_dir() == str(app)
     assert (app / paths.CONFIG_NAME).read_text(encoding="utf-8") == "freq=600\n"
+
+
+def test_reverse_migration_failure_keeps_marker(monkeypatch, tmp_path) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / paths.CONFIG_NAME).write_text("freq=300\n", encoding="utf-8")
+    (local / paths.FALLBACK_MARKER_NAME).write_text("2026-01-01 00:00:00\n", encoding="utf-8")
+
+    _reset(monkeypatch, str(app), lambda directory: True)
+    monkeypatch.setattr(paths, "_user_data_dir", lambda: str(local))
+
+    def fail_copy(source, target):
+        raise OSError("磁盘忙")
+
+    monkeypatch.setattr(paths.shutil, "copy2", fail_copy)
+    assert paths.data_dir() == str(app)
+    assert (local / paths.FALLBACK_MARKER_NAME).exists()
+    assert not (app / paths.CONFIG_NAME).exists()
+
+
+def test_forward_migration_moves_source_config(monkeypatch, tmp_path) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    local = tmp_path / "local"
+    (app / paths.CONFIG_NAME).write_text("freq=600\n", encoding="utf-8")
+
+    _reset(
+        monkeypatch,
+        str(app),
+        lambda directory: os.path.normcase(str(directory)) != os.path.normcase(str(app)),
+    )
+    monkeypatch.setattr(paths, "_user_data_dir", lambda: str(local))
+    assert paths.data_dir() == str(local)
+    assert (local / paths.CONFIG_NAME).exists()
+    assert not (app / paths.CONFIG_NAME).exists()

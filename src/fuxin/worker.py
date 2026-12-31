@@ -45,6 +45,7 @@ class Monitor:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._intent_lock = threading.Lock()
         self._run_id = 0
         self._stop_reason = ""
         self._stop_error = False
@@ -71,7 +72,7 @@ class Monitor:
         try:
             callback(self.snapshot())
         except Exception:
-            pass
+            self._log_exc("[异常] 状态回调失败")
 
     def _alive(self, run_id: int, stop: threading.Event) -> bool:
         return not stop.is_set() and run_id == self._run_id
@@ -126,12 +127,11 @@ class Monitor:
                     return False, "正在停止，请稍候再试"
                 return True, ""
 
-        user, password = self.config.credentials()
-        if not user or not password:
-            return False, "请先输入并保存学号和密码"
+            user, password = self.config.credentials()
+            if not user or not password:
+                return False, "请先输入并保存学号和密码"
 
-        interval = max(paths.MIN_FREQ, self.config.freq_value())
-        with self._lock:
+            interval = max(paths.MIN_FREQ, self.config.freq_value())
             self._run_id += 1
             run_id = self._run_id
             self._stop = threading.Event()
@@ -148,18 +148,24 @@ class Monitor:
                 daemon=True,
             )
             self._thread = thread
+            # 在同一把锁内启动线程：避免并发 start 双线程，以及未启动线程被 stop join
+            thread.start()
 
         self.logger.log(
             f"========== 启动监控 run={run_id} 频率={interval}秒/次 "
             f"门户={net.portal_host()} =========="
         )
-        thread.start()
         if persist_intent:
-            try:
-                self.config.set_auto_run(True)
-                self.config.save()
-            except Exception as exc:
-                self.logger.log(f"记录自动运行意图失败：{exc}")
+            with self._intent_lock:
+                # 仍以当前 run 为准，避免旧线程/旧停止流程反向覆盖
+                with self._lock:
+                    stale = run_id != self._run_id
+                if not stale:
+                    try:
+                        self.config.set_auto_run(True)
+                        self.config.save()
+                    except Exception as exc:
+                        self.logger.log(f"记录自动运行意图失败：{exc}")
         self._emit_state()
         return True, ""
 
@@ -194,11 +200,15 @@ class Monitor:
             label = "用户手动停止" if by_user else (reason or "停止监控")
             self.logger.log(f"[运行] {label} run={run_id}")
             if by_user:
-                try:
-                    self.config.set_auto_run(False)
-                    self.config.save()
-                except Exception as exc:
-                    self.logger.log(f"清除自动运行意图失败：{exc}")
+                with self._intent_lock:
+                    with self._lock:
+                        stale = run_id != self._run_id
+                    if not stale:
+                        try:
+                            self.config.set_auto_run(False)
+                            self.config.save()
+                        except Exception as exc:
+                            self.logger.log(f"清除自动运行意图失败：{exc}")
         self._emit_state()
 
         # 工作线程内部请求停止（如账号错误）：不做等待
@@ -280,7 +290,13 @@ class Monitor:
             # 探测自身异常（代码/环境问题）不应终止整个监控，跳过本轮等待恢复
             self._log_exc(f"[异常] 连通性探测异常 run={run_id}")
             self.logger.log("[数据] 探测异常，本轮跳过（不触发认证）")
-            self._update(run_id, online=None, last_message="连通性探测异常，本轮跳过")
+            self._update(
+                run_id,
+                online=None,
+                last_check=_now_text(),
+                phase=PHASE_RUNNING if last_online else PHASE_WAITING,
+                last_message="连通性探测异常，本轮跳过",
+            )
             return last_online
         cost = int((time.monotonic() - started) * 1000)
 
@@ -326,12 +342,16 @@ class Monitor:
                 self.logger.log(f"[认证] 收到停止请求，认证中止 run={run_id}")
                 return False
             except auth.AuthFatal as exc:
+                if not self._alive(run_id, stop):
+                    return False
                 message = str(exc)
                 self.logger.log(f"认证失败（不可恢复）：{message}")
                 self._update(run_id, last_message=message)
                 self.stop(by_user=False, reason=message, error=True)
                 return False
             except auth.AuthFailed as exc:
+                if not self._alive(run_id, stop):
+                    return False
                 message = str(exc)
                 cost = int((time.monotonic() - started) * 1000)
                 if auth.is_account_error(message):
@@ -344,14 +364,17 @@ class Monitor:
                 self.logger.log(f"[认证] 第{fail}次失败 用时={cost}ms：{message}")
                 if fail >= MAX_FAIL:
                     self.logger.log(f"已认证失败 {MAX_FAIL} 次，不再重新尝试")
-                    self._update(run_id, last_message="已认证失败 3 次，不再重新尝试")
-                    self.stop(by_user=False, reason="已认证失败 3 次，不再重新尝试", error=True)
+                    stop_message = f"已认证失败 {MAX_FAIL} 次，不再重新尝试"
+                    self._update(run_id, last_message=stop_message)
+                    self.stop(by_user=False, reason=stop_message, error=True)
                     return False
                 self.logger.log(f"已认证失败 {fail} 次，{RETRY_GAP} 秒后重新尝试")
                 if stop.wait(RETRY_GAP):
                     return False
                 continue
             except Exception:
+                if not self._alive(run_id, stop):
+                    return False
                 fail += 1
                 self._update(run_id, fail_count=fail)
                 self._log_exc(f"[异常] 认证异常 run={run_id} 第{fail}次")

@@ -36,13 +36,20 @@ class Tray:
     def _load_image(self):
         try:
             from PIL import Image
-
-            for name in ("icon.png", "icon.ico"):
-                candidate = paths.asset_path(name)
-                if os.path.exists(candidate):
-                    return Image.open(candidate)
         except Exception as exc:  # 图标加载失败不应影响主程序
             self.logger.log(f"托盘图标加载失败：{exc}")
+            return None
+        for name in ("icon.png", "icon.ico"):
+            candidate = paths.asset_path(name)
+            if not os.path.exists(candidate):
+                continue
+            try:
+                with Image.open(candidate) as image:
+                    image.load()
+                    # copy 脱离文件句柄，避免惰性打开长期占用图标文件
+                    return image.copy()
+            except Exception as exc:
+                self.logger.log(f"托盘图标加载失败（{name}）：{exc}")
         return None
 
     def start(self) -> bool:
@@ -58,7 +65,7 @@ class Tray:
         image = self._load_image()
         if image is None:
             self._available = False
-            self.logger.log("托盘不可用：找不到图标资源 assets/icon.png")
+            self.logger.log("托盘不可用：找不到可用图标资源 assets/icon.png / icon.ico")
             return False
 
         menu = pystray.Menu(
@@ -70,6 +77,7 @@ class Tray:
             self._icon = pystray.Icon("fuxin", image, self._tip_text(False), menu)
             self._thread = threading.Thread(target=self._icon.run, name="fuxin-tray", daemon=True)
             self._thread.start()
+            self._available = True
             self.logger.log("[托盘] 图标已创建")
             return True
         except Exception as exc:

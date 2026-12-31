@@ -54,6 +54,18 @@
     ready: false,
   };
 
+  // 未保存的本地编辑（避免 800ms 轮询把失焦后的输入覆盖回旧配置）
+  const dirty = { user: false, freq: false };
+  // 请求在途标记：渲染时保留禁用态，避免轮询把按钮重新启用导致重复提交
+  const busy = {
+    main: false,
+    autoStart: false,
+    scope: false,
+    saveUser: false,
+    savePass: false,
+    saveFreq: false,
+  };
+
   // 用户手动关掉的提示不要再被 800ms 轮询反复弹出来
   let dismissedNotice = "";
 
@@ -99,7 +111,7 @@
     }
 
     el.mainBtn.className = "main-btn " + (running ? "running" : "idle");
-    el.mainBtn.disabled = stopping;
+    el.mainBtn.disabled = stopping || busy.main;
     el.mainBtnText.textContent = stopping ? "停止中…" : running ? "停 止" : "启 动";
 
     if (state.online === true) {
@@ -150,9 +162,18 @@
 
   function renderAutoStart() {
     const isSystem = state.autostartScope === "system";
+    const systemSupported = !!state.autostartSystemSupported;
+    const systemOption = el.autoScope.querySelector('option[value="system"]');
+    if (systemOption) {
+      systemOption.disabled = !systemSupported;
+      systemOption.title = systemSupported
+        ? ""
+        : "源码运行模式不支持系统级自启，请使用打包后的 exe";
+    }
     el.autoStart.classList.toggle("on", !!state.autostart);
     el.autoStart.setAttribute("aria-checked", state.autostart ? "true" : "false");
-    el.autoStart.disabled = false;
+    el.autoStart.disabled = busy.autoStart;
+    el.autoScope.disabled = busy.scope;
     el.autoStart.title = state.autostart
       ? "已启用，点击关闭"
       : (isSystem ? "未启用，点击开启（需管理员授权）" : "未启用，点击开启");
@@ -168,11 +189,11 @@
     const userValue = el.userInput.value.trim();
     const userDirty = !locked && userValue !== "" && userValue !== state.cfg.user;
     el.saveUser.classList.toggle("active", userDirty);
-    el.saveUser.disabled = !userDirty;
+    el.saveUser.disabled = !userDirty || busy.saveUser;
 
     const passDirty = !locked && el.passInput.value.length > 0;
     el.savePass.classList.toggle("active", passDirty);
-    el.savePass.disabled = !passDirty;
+    el.savePass.disabled = !passDirty || busy.savePass;
 
     const freqValue = Number(el.freqInput.value);
     const freqDirty =
@@ -181,7 +202,7 @@
       Number.isFinite(freqValue) &&
       freqValue !== state.cfg.freq;
     el.saveFreq.classList.toggle("active", freqDirty);
-    el.saveFreq.disabled = !freqDirty;
+    el.saveFreq.disabled = !freqDirty || busy.saveFreq;
   }
 
   /* ------------------------------------------------------------ 日志 */
@@ -219,6 +240,7 @@
   }
 
   function showEmptyLog() {
+    if (el.log.querySelector(".empty")) return;
     const div = document.createElement("div");
     div.className = "empty";
     div.textContent = "暂无日志。点击「启动」开始自动检测网络。";
@@ -228,13 +250,26 @@
   /* ------------------------------------------------------------ 配置同步 */
   function hydrateConfig(cfg) {
     if (!cfg) return;
+    const prev = state.cfg || {};
+    const userChanged = prev.user !== cfg.user;
+    const freqChanged = prev.freq !== cfg.freq;
     state.cfg = cfg;
-    if (document.activeElement !== el.userInput) {
-      el.userInput.value = cfg.user || "";
+    if (
+      document.activeElement !== el.userInput &&
+      (userChanged || !dirty.user)
+    ) {
+      const wantUser = cfg.user || "";
+      if (el.userInput.value !== wantUser) el.userInput.value = wantUser;
+      if (userChanged) dirty.user = false;
     }
     el.passInput.placeholder = cfg.hasPass ? "已保存，留空则不修改" : "请输入密码";
-    if (document.activeElement !== el.freqInput) {
-      el.freqInput.value = String(cfg.freq);
+    if (
+      document.activeElement !== el.freqInput &&
+      (freqChanged || !dirty.freq)
+    ) {
+      const wantFreq = String(cfg.freq);
+      if (el.freqInput.value !== wantFreq) el.freqInput.value = wantFreq;
+      if (freqChanged) dirty.freq = false;
     }
     el.hint.textContent = cfg.hasPass
       ? "提示：学号/密码已加密保存在程序目录；运行中不可修改。"
@@ -242,18 +277,26 @@
   }
 
   /* ------------------------------------------------------------ 后端调用 */
-  async function call(method, ...args) {
+  async function invoke(method, args, silent) {
     const backend = api();
     if (!backend || typeof backend[method] !== "function") {
-      toast("后端未就绪");
+      if (!silent) toast("后端未就绪");
       return null;
     }
     try {
       return await backend[method](...args);
     } catch (err) {
-      toast("调用失败：" + err);
+      if (!silent) toast("调用失败：" + err);
       return null;
     }
+  }
+
+  async function call(method, ...args) {
+    return invoke(method, args, false);
+  }
+
+  async function callSilent(method, ...args) {
+    return invoke(method, args, true);
   }
 
   function applyReply(reply) {
@@ -279,12 +322,10 @@
     if (polling || !state.ready) return;
     polling = true;
     try {
-      const data = await call("poll", state.cursor);
+      const data = await callSilent("poll", state.cursor);
       if (data) {
         if (data.config) hydrateConfig(data.config);
         if (data.state) {
-          const prevRunning = state.running;
-          const prevStopping = state.stopping;
           const prevPhase = state.phase;
           state.running = !!data.state.running;
           state.stopping = !!data.state.stopping;
@@ -292,13 +333,8 @@
           state.online = data.state.online;
           state.failCount = data.state.failCount || 0;
           state.lastCheck = data.state.lastCheck || "";
-          if (
-            prevRunning !== state.running ||
-            prevStopping !== state.stopping ||
-            state.running
-          ) {
-            renderState();
-          }
+          // 每次轮询后都重绘，避免 phase/online/failCount/lastCheck 变化未反映
+          renderState();
           if (state.phase === "error" && prevPhase !== "error" && data.state.message) {
             toast(data.state.message);
           }
@@ -312,9 +348,29 @@
   }
 
   /* ------------------------------------------------------------ 初始化 */
-  async function bootstrap() {
-    const data = await call("bootstrap");
-    if (!data) return;
+  let pollTimer = 0;
+  let bootstrapTimer = 0;
+  let bootstrapPending = false;
+  async function bootstrap(attempt = 0) {
+    if (state.ready || bootstrapPending) return;
+    bootstrapPending = true;
+    const data = await callSilent("bootstrap");
+    bootstrapPending = false;
+    if (!data) {
+      if (attempt === 0) {
+        showEmptyLog();
+        toast("等待后端连接…");
+      }
+      if (attempt < 20) {
+        clearTimeout(bootstrapTimer);
+        bootstrapTimer = setTimeout(
+          () => bootstrap(attempt + 1),
+          Math.min(2000, 400 + attempt * 400)
+        );
+      }
+      return;
+    }
+    clearTimeout(bootstrapTimer);
     state.ready = true;
     el.ver.textContent = data.version || "v2.1.0-alpha1";
     state.autostart = !!data.autostart;
@@ -341,69 +397,127 @@
     } else {
       showEmptyLog();
     }
-    setInterval(poll, 800);
+    if (!pollTimer) pollTimer = setInterval(poll, 800);
+  }
+
+  function setPasswordVisible(visible) {
+    el.passInput.type = visible ? "text" : "password";
+    el.eyeBtn.setAttribute("aria-pressed", visible ? "true" : "false");
+    el.eyeBtn.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
   }
 
   /* ------------------------------------------------------------ 事件绑定 */
   function bind() {
     el.mainBtn.addEventListener("click", async () => {
-      if (state.stopping) return;
+      if (state.stopping || busy.main) return;
+      busy.main = true;
       el.mainBtn.disabled = true;
-      const reply = state.running ? await call("stop") : await call("start");
-      applyReply(reply);
-      el.mainBtn.disabled = !!state.stopping;
+      try {
+        const reply = state.running ? await call("stop") : await call("start");
+        applyReply(reply);
+      } finally {
+        busy.main = false;
+        renderState();
+      }
     });
 
     el.saveUser.addEventListener("click", async () => {
-      const reply = await call("save_user", el.userInput.value);
-      applyReply(reply);
+      if (busy.saveUser) return;
+      busy.saveUser = true;
+      el.saveUser.disabled = true;
+      try {
+        const reply = await call("save_user", el.userInput.value);
+        if (reply && reply.ok) dirty.user = false;
+        applyReply(reply);
+      } finally {
+        busy.saveUser = false;
+        refreshSaveButtons();
+      }
     });
 
     el.savePass.addEventListener("click", async () => {
-      const reply = await call("save_pass", el.passInput.value);
-      if (reply && reply.ok) el.passInput.value = "";
-      applyReply(reply);
+      if (busy.savePass) return;
+      busy.savePass = true;
+      el.savePass.disabled = true;
+      try {
+        const reply = await call("save_pass", el.passInput.value);
+        if (reply && reply.ok) {
+          el.passInput.value = "";
+          setPasswordVisible(false);
+        }
+        applyReply(reply);
+        refreshSaveButtons();
+      } finally {
+        busy.savePass = false;
+        refreshSaveButtons();
+      }
     });
 
     el.saveFreq.addEventListener("click", async () => {
-      const reply = await call("save_freq", el.freqInput.value);
-      applyReply(reply);
+      if (busy.saveFreq) return;
+      busy.saveFreq = true;
+      el.saveFreq.disabled = true;
+      try {
+        const reply = await call("save_freq", el.freqInput.value);
+        if (reply && reply.ok) dirty.freq = false;
+        applyReply(reply);
+      } finally {
+        busy.saveFreq = false;
+        refreshSaveButtons();
+      }
     });
 
     el.autoScope.addEventListener("change", async () => {
+      if (busy.scope) return;
       const scope = el.autoScope.value === "system" ? "system" : "user";
+      busy.scope = true;
       el.autoScope.disabled = true;
-      const reply = await call("set_autostart_scope", scope);
-      if (reply) {
-        // 信任后端 normalize_scope 的归一化结果，不用请求值覆盖本地状态
-        if (reply.autostartScope) state.autostartScope = reply.autostartScope;
-        if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
-        if (reply.bootTask) state.bootTask = reply.bootTask;
-        toast(reply.message || "已切换");
+      try {
+        const reply = await call("set_autostart_scope", scope);
+        if (reply) {
+          // 信任后端 normalize_scope 的归一化结果，不用请求值覆盖本地状态
+          if (reply.autostartScope) state.autostartScope = reply.autostartScope;
+          if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
+          if (typeof reply.autostartSystemSupported === "boolean") {
+            state.autostartSystemSupported = reply.autostartSystemSupported;
+          }
+          if (reply.bootTask) state.bootTask = reply.bootTask;
+          toast(reply.message || "已切换");
+        }
+      } finally {
+        busy.scope = false;
+        renderAutoStart();
       }
-      renderAutoStart();
-      el.autoScope.disabled = false;
     });
 
     el.autoStart.addEventListener("click", async () => {
+      if (busy.autoStart) return;
+      busy.autoStart = true;
       el.autoStart.disabled = true;
-      const want = !state.autostart;
-      const reply = await call("set_autostart", want, state.autostartScope);
-      if (reply) {
-        // 以后端回包为准，开关状态与开机任务状态一起同步
-        if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
-        if (reply.autostartScope) state.autostartScope = reply.autostartScope;
-        if (reply.bootTask) state.bootTask = reply.bootTask;
-        toast(
-          reply.message ||
-            (state.autostart ? "开机自启已开启" : "开机自启已关闭")
-        );
+      try {
+        const want = !state.autostart;
+        const reply = await call("set_autostart", want, state.autostartScope);
+        if (reply) {
+          // 以后端回包为准，开关状态与开机任务状态一起同步
+          if (typeof reply.autostart === "boolean") state.autostart = reply.autostart;
+          if (reply.autostartScope) state.autostartScope = reply.autostartScope;
+          if (typeof reply.autostartSystemSupported === "boolean") {
+            state.autostartSystemSupported = reply.autostartSystemSupported;
+          }
+          if (reply.bootTask) state.bootTask = reply.bootTask;
+          toast(
+            reply.message ||
+              (state.autostart ? "开机自启已开启" : "开机自启已关闭")
+          );
+        }
+      } finally {
+        busy.autoStart = false;
+        renderAutoStart();
       }
-      renderAutoStart();
     });
 
     el.eyeBtn.addEventListener("click", () => {
-      el.passInput.type = el.passInput.type === "password" ? "text" : "password";
+      setPasswordVisible(el.passInput.type === "password");
     });
 
     el.exportBtn.addEventListener("click", async () => {
@@ -432,10 +546,14 @@
             input.value = cleaned;
             toast("已过滤中文、空格与不可见字符");
           }
+          if (input === el.userInput) dirty.user = true;
           refreshSaveButtons();
         });
       } else {
-        input.addEventListener("input", refreshSaveButtons);
+        input.addEventListener("input", () => {
+          dirty.freq = true;
+          refreshSaveButtons();
+        });
       }
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter") {
@@ -452,11 +570,15 @@
     if (window.pywebview && window.pywebview.api) {
       bootstrap();
     } else {
-      window.addEventListener("pywebviewready", bootstrap, { once: true });
+      window.addEventListener("pywebviewready", () => bootstrap(), { once: true });
       setTimeout(() => {
-        if (!state.ready && !api()) {
-          showEmptyLog();
-          toast("等待后端连接…");
+        if (!state.ready) {
+          if (window.pywebview && window.pywebview.api) {
+            bootstrap();
+          } else {
+            showEmptyLog();
+            toast("等待后端连接…");
+          }
         }
       }, 3000);
     }

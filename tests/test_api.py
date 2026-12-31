@@ -130,8 +130,11 @@ def test_bootstrap_reports_load_error() -> None:
     assert data["loadError"] == config.load_error
 
 
-def test_autostart_save_failure_returns_readable_message() -> None:
+def test_autostart_save_failure_returns_readable_message(monkeypatch) -> None:
     """只读目录下切换自启作用域/开关，不能把 OSError 抛给前端。"""
+    from fuxin import autostart
+
+    monkeypatch.setattr(autostart, "is_supported", lambda scope: True)
     config = FakeConfig()
     config.save_error = "只读目录"
     api, log, _monitor = _make_api(config)
@@ -147,3 +150,50 @@ def test_autostart_save_failure_returns_readable_message() -> None:
     assert "保存失败" in reply.get("message", ""), reply.get("message")
     assert config.autostart_scope == "user"
     assert any("保存配置失败" in line for line in log.lines)
+
+
+def test_poll_cursor_advances_by_returned_entries() -> None:
+    config = FakeConfig()
+    api, log, _monitor = _make_api(config)
+    log.entries = [
+        {"seq": index, "time": "00:00:00", "text": f"line-{index}"}
+        for index in range(1, 305)
+    ]
+    reply = api.poll(0)
+    assert len(reply["entries"]) == 300
+    assert reply["cursor"] == 300
+    reply2 = api.poll(reply["cursor"])
+    assert [item["seq"] for item in reply2["entries"]] == [301, 302, 303, 304]
+    assert reply2["cursor"] == 304
+
+    boot = api.bootstrap()
+    assert len(boot["entries"]) == 200
+    assert boot["cursor"] == 304
+
+
+def test_set_autostart_unsupported_scope_not_persisted(monkeypatch) -> None:
+    from fuxin import autostart
+
+    config = FakeConfig()
+    api, _log, _monitor = _make_api(config)
+    monkeypatch.setattr(autostart, "is_supported", lambda scope: False)
+    reply = api.set_autostart(True, "system")
+    assert reply["ok"] is False
+    assert "不支持" in reply["message"]
+    assert config.autostart_scope == "user"
+    assert "save" not in config.saved
+
+
+def test_set_autostart_user_failure_rolls_back_boot_and_scope(monkeypatch) -> None:
+    from fuxin import autostart
+
+    config = FakeConfig()
+    config.autostart_scope = "system"
+    config.boot_enabled = True
+    api, _log, _monitor = _make_api(config)
+    monkeypatch.setattr(autostart, "is_supported", lambda scope: True)
+    monkeypatch.setattr(autostart, "enable", lambda scope: (False, "写入注册表被拒绝"))
+    reply = api.set_autostart(True, "user")
+    assert reply["ok"] is False
+    assert config.boot_enabled is True
+    assert config.autostart_scope == "system"

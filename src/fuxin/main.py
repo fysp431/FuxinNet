@@ -9,6 +9,7 @@ import ctypes
 import os
 import platform
 import sys
+import threading
 import time
 import traceback
 from ctypes import wintypes
@@ -37,6 +38,17 @@ _KERNEL32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCW
 _KERNEL32.CloseHandle.restype = wintypes.BOOL
 _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
 
+# 窗口句柄/参数显式声明：64 位下避免 HWND 被默认 c_int 截断
+_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+_USER32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_USER32.FindWindowW.restype = wintypes.HWND
+_USER32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_USER32.ShowWindow.restype = wintypes.BOOL
+_USER32.BringWindowToTop.argtypes = [wintypes.HWND]
+_USER32.BringWindowToTop.restype = wintypes.BOOL
+_USER32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_USER32.SetForegroundWindow.restype = wintypes.BOOL
+
 
 def enable_dpi_awareness() -> None:
     """Per-Monitor V2，失败逐级回退；不声明会导致 WebView 内容发虚。"""
@@ -64,7 +76,8 @@ def acquire_single_instance() -> bool:
     global _single_instance_handle
     handle = _KERNEL32.CreateMutexW(None, False, paths.MUTEX_NAME)
     if not handle:
-        return True
+        # 无法确认单实例（如已有提权实例导致 ERROR_ACCESS_DENIED）时失败安全
+        return False
     if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
         _KERNEL32.CloseHandle(handle)
         return False
@@ -93,14 +106,13 @@ def _show_message(text: str, title: str) -> None:
 
 def _foreground_window_by_title(title: str) -> bool:
     """把已存在的窗口恢复并前置（用于第二次启动时唤醒托盘里的实例）。"""
-    user32 = ctypes.windll.user32
-    hwnd = user32.FindWindowW(None, title)
+    hwnd = _USER32.FindWindowW(None, title)
     if not hwnd:
         return False
     SW_SHOWNORMAL = 1
-    user32.ShowWindow(hwnd, SW_SHOWNORMAL)
-    user32.BringWindowToTop(hwnd)
-    user32.SetForegroundWindow(hwnd)
+    _USER32.ShowWindow(hwnd, SW_SHOWNORMAL)
+    _USER32.BringWindowToTop(hwnd)
+    _USER32.SetForegroundWindow(hwnd)
     return True
 
 
@@ -164,6 +176,12 @@ def _run_app(start_minimized: bool) -> int:
     except OSError as exc:
         logger.log(f"写入运行标记失败：{exc}")
 
+    def _clear_marker() -> None:
+        try:
+            os.remove(paths.running_marker_path())
+        except OSError:
+            pass
+
     config = Config(logger)
     if config.load_error:
         logger.log(f"配置读取异常的提示已通过界面展示：{config.load_error}")
@@ -186,6 +204,7 @@ def _run_app(start_minimized: bool) -> int:
     if not os.path.exists(html_path):
         logger.log(f"界面资源缺失：{html_path}")
         _show_message(f"界面资源缺失：{html_path}", paths.APP_NAME)
+        _clear_marker()
         return 1
 
     window = webview.create_window(
@@ -201,13 +220,8 @@ def _run_app(start_minimized: bool) -> int:
         hidden=start_minimized,
     )
 
+    state_lock = threading.Lock()
     state = {"quitting": False, "close_logged": False}
-
-    def _clear_marker() -> None:
-        try:
-            os.remove(paths.running_marker_path())
-        except OSError:
-            pass
 
     def show_window() -> None:
         try:
@@ -219,35 +233,65 @@ def _run_app(start_minimized: bool) -> int:
         _foreground_window_by_title(paths.APP_NAME)
 
     def quit_app() -> None:
-        if state["quitting"]:
-            return
-        state["quitting"] = True
-        if monitor.running or monitor.stopping:
-            monitor.stop(by_user=False, reason="托盘退出", wait=True, timeout=3.0)
-            logger.log("托盘退出：已请求停止检测")
-        logger.log("软件关闭：用户手动退出（托盘菜单）")
-        state["close_logged"] = True
-        _clear_marker()
-        tray.stop()
+        with state_lock:
+            if state["quitting"]:
+                return
+            state["quitting"] = True
+            need_log = not state["close_logged"]
+            state["close_logged"] = True
         try:
-            window.destroy()
-        except Exception as exc:
-            logger.log(f"销毁窗口异常：{exc}")
+            if monitor.running or monitor.stopping:
+                monitor.stop(by_user=False, reason="托盘退出", wait=True, timeout=3.0)
+                logger.log("托盘退出：已请求停止检测")
+            if need_log:
+                logger.log("软件关闭：用户手动退出（托盘菜单）")
+        finally:
+            _clear_marker()
+            try:
+                tray.stop()
+            except Exception as exc:
+                logger.log(f"托盘移除异常：{exc}")
+            try:
+                window.destroy()
+            except Exception as exc:
+                logger.log(f"销毁窗口异常：{exc}")
 
-    tray = Tray(logger, on_show=show_window, on_quit=quit_app)
+    def _dispatch_to_ui(fn) -> None:
+        """托盘回调在 pystray 线程执行，优先投递回 WinForms UI 线程。"""
+        form = getattr(window, "native", None)
+        if form is not None:
+            try:
+                if form.InvokeRequired:
+                    from System import Action
+
+                    form.BeginInvoke(Action(fn))
+                    return
+            except Exception as exc:
+                logger.log(f"投递窗口回调失败，改为直接执行：{exc}")
+        fn()
+
+    def _on_tray_show() -> None:
+        _dispatch_to_ui(show_window)
+
+    def _on_tray_quit() -> None:
+        _dispatch_to_ui(quit_app)
+
+    tray = Tray(logger, on_show=_on_tray_show, on_quit=_on_tray_quit)
     api.tray = tray
 
     def on_closed() -> None:
-        if state["quitting"]:
-            return
-        state["quitting"] = True
+        with state_lock:
+            if state["quitting"]:
+                return
+            state["quitting"] = True
+            need_log = not state["close_logged"]
+            state["close_logged"] = True
         try:
             if monitor.running or monitor.stopping:
                 monitor.stop(by_user=False, reason="软件关闭", wait=True, timeout=2.0)
-            if not state["close_logged"]:
+            if need_log:
                 # 兜底：FormClosing 钩子未覆盖到的路径
                 logger.log("软件关闭：用户手动退出（关闭窗口）")
-                state["close_logged"] = True
         except Exception:
             logger.log("关闭时发生异常：" + traceback.format_exc(limit=3))
         _clear_marker()
@@ -288,18 +332,23 @@ def _run_app(start_minimized: bool) -> int:
             reason = args.CloseReason
 
             # 程序已主动退出：直接放行，日志已在 quit_app 记录
-            if state["quitting"]:
+            with state_lock:
+                already_quitting = state["quitting"]
+            if already_quitting:
                 args.Cancel = False
                 return
 
             # 系统关机 / 注销：放行，绝不隐藏、绝不阻塞
             if reason == CloseReason.WindowsShutDown:
                 args.Cancel = False
-                if not state["close_logged"]:
+                with state_lock:
+                    need_log = not state["close_logged"]
+                    if need_log:
+                        state["close_logged"] = True
+                if need_log:
                     logger.log(
                         "软件关闭：系统关机或注销，非用户操作（Windows 会话结束）"
                     )
-                    state["close_logged"] = True
                 _clear_marker()
                 return
 
@@ -312,11 +361,14 @@ def _run_app(start_minimized: bool) -> int:
             if reason == CloseReason.UserClosing:
                 if not tray.available:
                     args.Cancel = False
-                    if not state["close_logged"]:
+                    with state_lock:
+                        need_log = not state["close_logged"]
+                        if need_log:
+                            state["close_logged"] = True
+                    if need_log:
                         logger.log(
                             "软件关闭：用户关闭窗口（托盘不可用，程序随之退出）"
                         )
-                        state["close_logged"] = True
                     _clear_marker()
                     return
                 # 托盘可用：隐藏到托盘，取消关闭
@@ -343,6 +395,14 @@ def _run_app(start_minimized: bool) -> int:
 
         if not tray.start():
             logger.log("托盘不可用：关闭窗口将直接退出程序")
+            if start_minimized:
+                # --min 启动时窗口默认隐藏；托盘不可用必须显式显示，避免无入口
+                try:
+                    window.show()
+                    window.restore()
+                    _foreground_window_by_title(paths.APP_NAME)
+                except Exception as exc:
+                    logger.log(f"显示主窗口失败：{exc}")
         else:
             tray.set_running(monitor.running)
             if start_minimized:
@@ -382,6 +442,7 @@ def _run_app(start_minimized: bool) -> int:
                 "无法初始化界面内核。\n请安装 Microsoft Edge WebView2 运行时后重试。",
                 paths.APP_NAME,
             )
+            _clear_marker()
             return 1
     return 0
 

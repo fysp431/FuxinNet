@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import tempfile
 import threading
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -74,8 +75,33 @@ class Config:
     def reload(self) -> None:
         """从磁盘重新读取配置，用于长期运行的进程感知外部修改。"""
         with self._lock:
-            self._reset_fields()
-            self.load()
+            path = self._config_path()
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read()
+            except OSError as exc:
+                # 整文件读取失败时保留旧配置；否则一次瞬时失败会被 headless
+                # 误读成“系统级软开关已关闭”而永久退出。
+                self.load_error = f"配置文件读取失败：{exc}"
+                self._logger.log(self.load_error)
+                return
+            # 先在临时对象上完整解析，成功后再原子替换内存字段
+            temp = Config.__new__(Config)
+            temp._logger = self._logger
+            temp.base_dir = self.base_dir
+            temp._lock = threading.RLock()
+            temp._reset_fields()
+            temp._apply_raw(raw)
+            for name in (
+                "user",
+                "password",
+                "freq",
+                "autostart_scope",
+                "auto_run",
+                "boot_enabled",
+                "load_error",
+            ):
+                setattr(self, name, getattr(temp, name))
 
     # ---------- 读写 ----------
     def _config_path(self) -> str:
@@ -95,6 +121,9 @@ class Config:
             self._logger.log(self.load_error)
             return
 
+        self._apply_raw(raw)
+
+    def _apply_raw(self, raw: str) -> None:
         saw_boot_enabled = False
         for line in raw.replace("\r\n", "\n").split("\n"):
             line = line.strip()
@@ -143,12 +172,27 @@ class Config:
             lines.append(f"boot_enabled={1 if self.boot_enabled else 0}")
             payload = "\n".join(lines) + "\n"
             target = self._config_path()
-            tmp = target + ".tmp"
+            directory = os.path.dirname(os.path.abspath(target))
+            fd = -1
+            tmp = ""
             try:
-                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fd, tmp = tempfile.mkstemp(
+                    prefix=".fuxin_config_", suffix=".tmp", dir=directory
+                )
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(payload)
                 os.replace(tmp, target)
             except OSError as exc:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if tmp:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
                 self._logger.log(f"配置保存失败：{exc}")
                 raise
 

@@ -92,6 +92,7 @@ def _migrate_legacy_config(source_dir: str, target_dir: str) -> bool:
     """把 ``source_dir`` 的配置搬到 ``target_dir``，成功返回 True。
 
     目标已有配置时不覆盖（用户当前的设置优先）。
+    采用移动语义：复制成功后删除源文件，避免两个位置各留一份旧副本。
     """
     source = os.path.join(source_dir, CONFIG_NAME)
     target = os.path.join(target_dir, CONFIG_NAME)
@@ -99,9 +100,13 @@ def _migrate_legacy_config(source_dir: str, target_dir: str) -> bool:
         return False
     try:
         shutil.copy2(source, target)
-        return True
     except OSError:
         return False
+    try:
+        os.remove(source)
+    except OSError:
+        pass
+    return True
 
 
 def _fallback_marker(directory: str) -> str:
@@ -148,9 +153,15 @@ def data_dir() -> str:
             # 反向迁移：仅当之前确实回退过（有标记）才搬回来
             user_dir = _user_data_dir()
             if os.path.exists(_fallback_marker(user_dir)):
-                if _migrate_legacy_config(user_dir, preferred):
+                user_cfg = os.path.join(user_dir, CONFIG_NAME)
+                app_cfg = os.path.join(preferred, CONFIG_NAME)
+                if not os.path.exists(user_cfg) or os.path.exists(app_cfg):
+                    # 没有可迁移的源，或目标已有配置：本次无需迁移，可清标记
+                    _clear_fallback_marker(user_dir)
+                elif _migrate_legacy_config(user_dir, preferred):
                     _data_dir_note += f"（已从用户目录迁回 {CONFIG_NAME}）"
-                _clear_fallback_marker(user_dir)
+                    _clear_fallback_marker(user_dir)
+                # 迁移失败（如文件锁/磁盘满）保留标记，下次启动继续重试
             return _data_dir
 
         fallback = _user_data_dir()

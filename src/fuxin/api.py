@@ -32,6 +32,7 @@ class Api:
 
     # ------------------------------------------------------------ 基础信息
     def bootstrap(self) -> dict:
+        entries, cursor = self.logger.snapshot_with_cursor(200)
         return {
             "version": paths.APP_VERSION,
             "subtitle": paths.APP_SUBTITLE,
@@ -39,8 +40,8 @@ class Api:
             "email": paths.AUTHOR_EMAIL,
             "appDir": paths.data_dir(),
             "logPath": paths.log_path(),
-            "cursor": self.logger.cursor(),
-            "entries": self.logger.snapshot(200),
+            "cursor": cursor,
+            "entries": entries,
             "config": self._config_view(),
             "state": self.monitor.snapshot(),
             "loadError": self.config.load_error,
@@ -74,9 +75,9 @@ class Api:
             cursor = int(cursor)
         except (TypeError, ValueError):
             cursor = 0
-        entries = self.logger.entries_since(cursor)
+        entries, new_cursor = self.logger.fetch_since(cursor)
         return {
-            "cursor": self.logger.cursor(),
+            "cursor": new_cursor,
             "entries": entries,
             "state": self.monitor.snapshot(),
             "config": self._config_view(),
@@ -214,20 +215,48 @@ class Api:
         self.config.set_boot_enabled(previous)
         return False
 
+    def _restore_boot_enabled(self, previous: bool) -> bool:
+        """回滚软开关并落盘；落盘失败会记录日志。"""
+        if self.config.boot_enabled_value() == previous:
+            return True
+        if self._set_boot_enabled(previous):
+            return True
+        self.logger.log("回滚系统级自启软开关失败：配置保存失败")
+        return False
+
+    def _rollback_scope(self, previous: str, detail: str) -> str:
+        """回滚作用域并落盘；失败时把提示补全，避免内存与磁盘不一致还宣称已恢复。"""
+        if self.config.autostart_scope == previous:
+            return detail
+        self.config.autostart_scope = previous
+        if self._persist():
+            return detail
+        self.logger.log("回滚开机自启作用域失败：配置保存失败")
+        return detail + "（作用域回滚保存失败，请检查数据目录权限）"
+
     def _enable_system_level(self) -> tuple[bool, str]:
-        """开启系统级自启：用户级为前置，任务缺失时安装，最后打开软开关。"""
+        """开启系统级自启：先落盘软开关，再补齐用户级/任务；任一步失败都回滚软开关。"""
+        previous_boot = self.config.boot_enabled_value()
+        if not self._set_boot_enabled(True):
+            return False, _SAVE_FAILED
+
+        enabled_user_now = False
         if not autostart.is_enabled(autostart.SCOPE_USER):
             ok, detail = autostart.enable(autostart.SCOPE_USER)
             if not ok:
+                self._restore_boot_enabled(previous_boot)
                 return False, "开启用户级自启失败：" + detail
+            enabled_user_now = True
             self.logger.log("已启用用户级开机自启：" + detail)
         if not boot_task.is_installed_for_current_exe():
             ok, detail = autostart.enable(autostart.SCOPE_SYSTEM)
             if not ok:
+                if enabled_user_now:
+                    # 回滚本次新开的用户级自启，避免留下半开状态
+                    autostart.disable(autostart.SCOPE_USER)
+                self._restore_boot_enabled(previous_boot)
                 return False, detail
             self.logger.log("已安装系统级开机任务：" + detail)
-        if not self._set_boot_enabled(True):
-            return False, _SAVE_FAILED
         return True, ""
 
     def _disable_all_levels(self) -> tuple[bool, str]:
@@ -237,7 +266,7 @@ class Api:
             return False, _SAVE_FAILED
         ok, detail = autostart.disable(autostart.SCOPE_USER)
         if not ok:
-            self._set_boot_enabled(previous)  # 失败回滚，保持原开关状态
+            self._restore_boot_enabled(previous)  # 失败回滚，保持原开关状态
             return False, detail
         return True, ""
 
@@ -266,8 +295,7 @@ class Api:
         if scope == autostart.SCOPE_SYSTEM:
             ok, detail = self._enable_system_level()
             if not ok:
-                self.config.autostart_scope = previous
-                self._persist()
+                detail = self._rollback_scope(previous, detail)
                 self.logger.log("切换到系统级自启失败：" + detail)
                 return self._autostart_reply(False, detail)
             self.logger.log("已开启系统级开机自启")
@@ -275,9 +303,8 @@ class Api:
 
         # 系统级 → 用户级：只关闭系统级，用户级保持开启
         if not self._set_boot_enabled(False):
-            self.config.autostart_scope = previous
-            self._persist()
-            return self._autostart_reply(False, _SAVE_FAILED)
+            detail = self._rollback_scope(previous, _SAVE_FAILED)
+            return self._autostart_reply(False, detail)
         self.logger.log("已关闭系统级开机自启（用户级保持开启）")
         return self._autostart_reply(True, f"开机自启作用域：{label}")
 
@@ -285,35 +312,39 @@ class Api:
         """开启/关闭开机自启；scope 为空时用上次记住的作用域。"""
         target = autostart.normalize_scope(scope or self.config.autostart_scope)
         previous = self.config.autostart_scope
+        label = "用户级" if target == autostart.SCOPE_USER else "系统级"
+        if not autostart.is_supported(target):
+            message = f"源码运行模式不支持{label}自启，请使用打包后的 exe"
+            self.logger.log(message)
+            return self._autostart_reply(False, message)
+
         self.config.autostart_scope = target
         # 作用域落盘失败时不要动注册表：否则界面提示失败但自启已被改掉
         if not self._persist():
             self.config.autostart_scope = previous
             return self._autostart_reply(False, _SAVE_FAILED)
 
-        label = "用户级" if target == autostart.SCOPE_USER else "系统级"
-        if not autostart.is_supported(target):
-            self.logger.log(f"{label}开机自启在当前环境不可用（源码运行模式）")
-            return self._autostart_reply(
-                False, "源码运行模式不支持系统级自启，请使用打包后的 exe"
-            )
-
         if enabled:
             if target == autostart.SCOPE_SYSTEM:
                 ok, detail = self._enable_system_level()
                 if not ok:
+                    detail = self._rollback_scope(previous, detail)
                     self.logger.log("启用系统级开机自启失败：" + detail)
                     return self._autostart_reply(False, detail)
                 self.logger.log("已开启系统级开机自启")
                 return self._autostart_reply(True, "系统级自启已开启（开机未登录也运行）")
 
             # 用户级开启：确保系统级软开关关闭
+            previous_boot = self.config.boot_enabled_value()
             if not self._set_boot_enabled(False):
-                return self._autostart_reply(False, _SAVE_FAILED)
+                detail = self._rollback_scope(previous, _SAVE_FAILED)
+                return self._autostart_reply(False, detail)
             ok, detail = autostart.enable(target)
             if ok:
                 self.logger.log(f"已启用{label}开机自启：" + detail)
             else:
+                self._restore_boot_enabled(previous_boot)
+                detail = self._rollback_scope(previous, detail)
                 self.logger.log(f"启用{label}开机自启失败：" + detail)
                 return self._autostart_reply(False, detail)
             return self._autostart_reply(True, "用户级自启已开启")
@@ -321,6 +352,7 @@ class Api:
         # 关闭：系统级与用户级一起关
         ok, detail = self._disable_all_levels()
         if not ok:
+            detail = self._rollback_scope(previous, detail)
             self.logger.log(f"关闭{label}开机自启失败：" + detail)
             return self._autostart_reply(False, detail)
         self.logger.log(f"已关闭{label}开机自启")

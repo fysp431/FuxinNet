@@ -20,14 +20,23 @@ import time
 _FIELD_NAMES = (
     r"mac(?:address|addr)?|wlanuserip|snmpagentip|nasportid|nasip|wlanacip|userip|ipv6|apmac"
 )
-_SECRET_NAMES = r"password|passwd|pass|pwd|token|ticket"
+# 敏感键：精确 pass/pwd，同时覆盖 accessToken / refreshToken / sessionTicket /
+# X-Auth-Token / newPassword / client_secret 等常见复合键；不能误伤 compass=abc。
+_SECRET_NAMES = (
+    r"(?:"
+    r"(?:password|passwd|pass|pwd)"
+    r"|(?-i:[A-Za-z0-9]+(?:Password|Passwd|Pwd|Pass|PWD))"
+    r"|[A-Za-z0-9]+[_-](?:password|passwd|pass|pwd)"
+    r"|[A-Za-z0-9_-]*(?:token|ticket|secret)[A-Za-z0-9_-]*"
+    r")"
+)
 
 # key=value / key%3Dvalue 形式（前边界避免 compass=abc 误伤）
 _KV_FIELD_RE = re.compile(
     rf"(?i)(?<![A-Za-z])({_FIELD_NAMES})(=|%3d)([0-9a-f.:\-]{{4,}})"
 )
 _KV_SECRET_RE = re.compile(
-    rf"(?i)(?<![A-Za-z])({_SECRET_NAMES})(?![A-Za-z])(=|%3d)([^&\s'\"]+)"
+    rf"(?i)(?<![A-Za-z0-9_-])({_SECRET_NAMES})(?![A-Za-z0-9_-])(=|%3d)([^&\s'\"]+)"
 )
 
 # JSON 形式：{"mac":"0011...", "password":"..."}
@@ -36,6 +45,10 @@ _JSON_FIELD_RE = re.compile(
 )
 _JSON_SECRET_RE = re.compile(
     rf'(?i)(")({_SECRET_NAMES})\1(\s*:\s*")([^"]*)(")'
+)
+# Header / 日志里的 "X-Auth-Token: abc" 形式
+_HEADER_SECRET_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])({_SECRET_NAMES})(\s*:\s*)([^\s&'\"<>]+)"
 )
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -68,6 +81,7 @@ def mask_sensitive(text: str) -> str:
     """把 mac=...、wlanuserip=...、JSON 里的 mac/password 等打码。"""
     text = _JSON_SECRET_RE.sub(_mask_json_secret, text)
     text = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}****", text)
+    text = _HEADER_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}****", text)
     text = _JSON_FIELD_RE.sub(_mask_json_field, text)
     return _KV_FIELD_RE.sub(_mask_field, text)
 
@@ -92,6 +106,7 @@ class Logger:
         self._entries: list[dict] = []
         self._seq = 0
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._file_error_logged = False
         self._writes = 0
 
@@ -125,10 +140,13 @@ class Logger:
 
         with self._lock:
             self._seq += 1
-            self._entries.append({"seq": self._seq, "time": short, "text": text})
-            if len(self._entries) > self.max_entries:
-                del self._entries[: len(self._entries) - self.max_entries]
+            self._entries.append(
+                {"seq": self._seq, "time": short, "stamp": stamp, "text": text}
+            )
+            self._trim_entries_locked()
 
+        # 文件 IO / 轮转放在独立写锁里，避免阻塞界面读取内存日志
+        with self._io_lock:
             self._writes += 1
             if self._writes % _STAT_EVERY == 1:
                 self._rotate_if_needed()
@@ -139,14 +157,21 @@ class Logger:
             except OSError as exc:  # 磁盘不可写时不能让主流程崩掉
                 if not self._file_error_logged:
                     self._file_error_logged = True
-                    self._seq += 1
-                    self._entries.append(
-                        {
-                            "seq": self._seq,
-                            "time": short,
-                            "text": f"日志文件写入失败：{exc}",
-                        }
-                    )
+                    with self._lock:
+                        self._seq += 1
+                        self._entries.append(
+                            {
+                                "seq": self._seq,
+                                "time": short,
+                                "stamp": stamp,
+                                "text": f"日志文件写入失败：{exc}",
+                            }
+                        )
+                        self._trim_entries_locked()
+
+    def _trim_entries_locked(self) -> None:
+        if len(self._entries) > self.max_entries:
+            del self._entries[: len(self._entries) - self.max_entries]
 
     def log_block(self, message: object, limit: int = 4000) -> None:
         """多行日志（异常堆栈等）：逐行落盘，避免被换行清理压成一行。"""
@@ -159,6 +184,17 @@ class Logger:
         with self._lock:
             return [e for e in self._entries if e["seq"] > cursor][:limit]
 
+    def fetch_since(self, cursor: int, limit: int = 300) -> tuple[list[dict], int]:
+        """一次持锁取回增量与对应游标，避免两次加锁之间丢日志。
+
+        游标推进到本次实际返回的最后一条序号；没有条目时保持原游标，
+        超过 limit 的剩余日志留给下一次轮询继续取，不会被静默丢弃。
+        """
+        with self._lock:
+            entries = [e for e in self._entries if e["seq"] > cursor][:limit]
+            new_cursor = entries[-1]["seq"] if entries else cursor
+            return entries, new_cursor
+
     def cursor(self) -> int:
         with self._lock:
             return self._seq
@@ -166,6 +202,13 @@ class Logger:
     def snapshot(self, limit: int = 500) -> list[dict]:
         with self._lock:
             return list(self._entries[-limit:])
+
+    def snapshot_with_cursor(self, limit: int = 200) -> tuple[list[dict], int]:
+        """一次持锁取初始快照与后续增量起点，避免 bootstrap 重复/漏日志。"""
+        with self._lock:
+            rows = list(self._entries[-limit:])
+            cursor = rows[-1]["seq"] if rows else self._seq
+            return rows, cursor
 
     # ---------- 导出 ----------
     def export(self, dest_path: str) -> str:
@@ -186,7 +229,9 @@ class Logger:
                 continue
         if not parts:
             rows = self.snapshot(limit=self.max_entries)
-            parts = [f"[{row['time']}] {row['text']}\r\n" for row in rows]
+            parts = [
+                f"[{row.get('stamp') or row['time']}] {row['text']}\r\n" for row in rows
+            ]
         with open(dest_path, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(parts))
         return dest_path

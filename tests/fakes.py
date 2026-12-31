@@ -93,3 +93,11 @@ class FakeLogger:
 
     def entries_since(self, cursor: int, limit: int = 300) -> list[dict]:
         return [entry for entry in self.entries if entry["seq"] > cursor][:limit]
+
+    def fetch_since(self, cursor: int, limit: int = 300) -> tuple[list[dict], int]:
+        entries = self.entries_since(cursor, limit)
+        return entries, (entries[-1]["seq"] if entries else cursor)
+
+    def snapshot_with_cursor(self, limit: int = 200) -> tuple[list[dict], int]:
+        rows = self.snapshot(limit)
+        return rows, (rows[-1]["seq"] if rows else len(self.entries))

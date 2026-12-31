@@ -128,3 +128,46 @@ def test_authenticate_loop_success_is_reported(monkeypatch) -> None:
     result = monitor._authenticate_loop(monitor._run_id, monitor._stop, "u", "p", 1)
     assert result is True
     assert monitor.snapshot()["online"] is True
+
+
+def test_stop_during_auth_failure_keeps_idle_phase(monkeypatch) -> None:
+    log = FakeLogger()
+    monitor = worker.Monitor(FakeConfig(user="2025015413", password="pw"), log)
+    _patch_network_ready(monkeypatch)
+    monkeypatch.setattr(net, "check_online", lambda *args, **kwargs: False)
+
+    def fake_auth(stop, logger, user, password):
+        monitor.stop(by_user=True, reason="用户手动停止")
+        raise auth.AuthFailed("无法连接认证服务器")
+
+    monkeypatch.setattr(auth, "try_authenticate", fake_auth)
+    try:
+        ok, message = monitor.start()
+        assert ok, message
+        _wait_stopped(monitor)
+        assert monitor.phase == worker.PHASE_IDLE, monitor.phase
+        assert monitor.snapshot()["message"] == "用户手动停止"
+    finally:
+        monitor.stop(wait=True, timeout=2.0)
+
+
+def test_probe_exception_restores_phase_and_last_check(monkeypatch) -> None:
+    log = FakeLogger()
+    monitor = worker.Monitor(FakeConfig(), log)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(net, "check_online", boom)
+    result = monitor._do_check(0, monitor._stop, "u", "p", True, 1)
+    assert result is True
+    assert monitor.phase == worker.PHASE_RUNNING
+    assert monitor.last_check
+
+
+def test_emit_state_exception_is_logged() -> None:
+    log = FakeLogger()
+    monitor = worker.Monitor(FakeConfig(), log)
+    monitor.on_state = lambda snapshot: (_ for _ in ()).throw(RuntimeError("callback boom"))
+    monitor._emit_state()
+    assert any("状态回调失败" in line for line in log.lines)

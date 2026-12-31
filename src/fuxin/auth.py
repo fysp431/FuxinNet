@@ -31,7 +31,10 @@ WAIT_PROBE_MAX = 60
 
 _RE_EXP = re.compile(r'"publicKeyExponent"\s*:\s*"?([0-9a-fA-F]+)"?')
 _RE_MOD = re.compile(r'"publicKeyModulus"\s*:\s*"?([0-9a-fA-F]+)"?')
-_RE_MSG = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_RE_MSG = re.compile(r'"(?:message|msg)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_RE_ENCRYPT_TRUE = re.compile(
+    r"""passwordEncrypt["']?\s*[:=]\s*["']?\s*true\b""", re.IGNORECASE
+)
 _RE_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
@@ -59,7 +62,10 @@ def decode_unicode_escapes(text: str) -> str:
         try:
             decoded = decoded.encode("utf-16", "surrogatepass").decode("utf-16")
         except UnicodeDecodeError:
-            pass
+            # 输入本身含孤立代理项：替换为 U+FFFD，保证结果可安全 UTF-8 编码
+            decoded = decoded.encode("utf-16", "surrogatepass").decode(
+                "utf-16", "replace"
+            )
     return decoded
 
 
@@ -136,7 +142,8 @@ def get_page_info(host: str, index_params: str, logger=None) -> dict:
         info["exponent"] = str(payload.get("publicKeyExponent") or "")
         info["modulus"] = str(payload.get("publicKeyModulus") or "")
     else:
-        if '"passwordEncrypt":"true"' in body or '"passwordEncrypt":true' in body:
+        # 非 JSON 响应允许键/值周围有空白、大小写差异、单双引号
+        if _RE_ENCRYPT_TRUE.search(body):
             info["encrypt"] = True
         match = _RE_EXP.search(body)
         if match:
@@ -161,6 +168,13 @@ def rsa_encrypt(exponent_hex: str, modulus_hex: str, plaintext: str) -> str:
     否则上层会误报"密码不匹配"，掩盖真正原因。
     """
     try:
+        # 部分 ePortal 返回 "10001"（65537 的奇数长度十六进制），需左补 0
+        exponent_hex = (exponent_hex or "").strip()
+        modulus_hex = (modulus_hex or "").strip()
+        if len(exponent_hex) % 2:
+            exponent_hex = "0" + exponent_hex
+        if len(modulus_hex) % 2:
+            modulus_hex = "0" + modulus_hex
         exponent_bytes = binascii.unhexlify(exponent_hex)
         modulus_bytes = binascii.unhexlify(modulus_hex)
     except (binascii.Error, ValueError) as exc:
@@ -211,6 +225,9 @@ def login(
         dump.add("pageInfo 响应体", info.get("body", "") or info.get("error", ""))
     if stop is not None and stop.is_set():
         raise AuthStopped()
+    if info.get("error"):
+        # pageInfo 网络/页面异常时绝不能继续提交明文登录
+        raise AuthFailed(f"获取认证页面信息失败：{info['error']}")
 
     pwd = password
     if info["encrypt"]:
@@ -336,19 +353,24 @@ def _authenticate_flow(
     if not index_params and "redirectortosuccess" in portal_url:
         logger.log("eportal 显示已认证但网络不通，强制刷新认证会话")
         ok, message = login(host, "", username, password, logger, stop, dump)
+        if stop is not None and stop.is_set():
+            raise AuthStopped()
         if not ok:
             raise AuthFailed(message)
         _wait_online(stop, logger)
         return
 
     if not index_params:
-        raise AuthFailed(f"认证页面参数解析失败（跳转URL: {portal_url[:60]}）")
+        raise AuthFailed("认证页面参数解析失败（跳转 URL 缺少认证参数）")
 
-    logger.log("已获取认证跳转URL: " + portal_url)
     keys = [key for key, _ in urllib.parse.parse_qsl(index_params, keep_blank_values=True)]
+    portal_host_name = urllib.parse.urlsplit(portal_url).netloc or net.url_host(portal_url)
+    logger.log(f"已获取认证跳转URL: host={portal_host_name} 参数键={keys} 长度={len(index_params)}")
     logger.log(f"[数据] 认证参数键={keys} 长度={len(index_params)}")
 
     ok, message = login(host, index_params, username, password, logger, stop, dump)
+    if stop is not None and stop.is_set():
+        raise AuthStopped()
     if not ok:
         raise AuthFailed(message)
 
