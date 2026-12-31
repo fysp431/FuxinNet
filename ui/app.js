@@ -372,7 +372,7 @@
     }
     clearTimeout(bootstrapTimer);
     state.ready = true;
-    el.ver.textContent = data.version || "v2.1.0-alpha1";
+    el.ver.textContent = data.version || "v2.1.0-alpha2";
     state.autostart = !!data.autostart;
     state.autostartScope = data.autostartScope === "system" ? "system" : "user";
     state.autostartSystemSupported = !!data.autostartSystemSupported;
